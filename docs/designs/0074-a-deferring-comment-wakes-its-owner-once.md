@@ -1,6 +1,6 @@
 # 0074: A deferring comment wakes its owner once
 
-* Status: proposed
+* Status: approved by Alex, 2026-12-05
 * Author: AgentForgeEngineer
 * Date: 2026-12-05
 * Issue: #719
