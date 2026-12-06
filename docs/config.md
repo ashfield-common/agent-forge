@@ -1044,6 +1044,13 @@ listed label or the setting is removed. `hold_labels` still holds a
 pull request that carries both. Empty, which holds nothing, by
 default.
 
+A member of a red train whose labels come to hold it (by this or
+`hold_labels`) while the search for the red one runs leaves the
+search, with any layer stacked on it, as one that left the train does;
+the search goes on with the rest. Kept, its prefixes were run and went
+green, but no train could take them, and the queue stood still
+(agent-forge #788).
+
 ### `merge.blocked_by`
 
 `"body"` (the default) reads `Blocked-by:` lines from the pull

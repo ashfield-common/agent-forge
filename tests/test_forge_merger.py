@@ -5579,6 +5579,23 @@ class TickAhead(RepoCase):
         # A layer gone (merged, closed) is left out.
         self.assertEqual(m.with_suspects([five, six], saved, [five, six]),
                          [five, six])
+        # agent-forge #788: a suspect whose label went while its train
+        # ran is held by merge.only_labels now, and leaves the search,
+        # with the layer stacked on it; the others stay.
+        frozen = dict(pr(21, base="main"), labels=[])
+        above = dict(pr(22, base="b21"), labels=[{"name": "Split"}])
+        kept = dict(pr(23), labels=[{"name": "Split"}])
+        saved2 = {"suspects": [{"pr": 21}, {"pr": 22}, {"pr": 23}]}
+        with mock.patch.object(m, "ONLY_LABELS", ("Split",)):
+            self.assertEqual(m.with_suspects([kept], saved2,
+                                             [frozen, above, kept]), [kept])
+            self.assertEqual(m.label_hold(frozen),
+                             "merging only pull requests labelled Split")
+            self.assertIsNone(m.label_hold(kept))
+        with mock.patch.object(m, "HOLD_LABELS", ("Hold",)):
+            held = dict(pr(21), labels=[{"name": "Hold"}])
+            self.assertEqual(m.with_suspects([kept], saved2,
+                                             [held, above, kept]), [kept])
         # agent-forge #452: one waited on that isn't a suspect (an
         # urgent one, first in the queue) goes behind the suspects, so a
         # suspect is predicted first and the search goes on.

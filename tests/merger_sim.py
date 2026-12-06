@@ -513,6 +513,20 @@ class World:
         if pr["state"] == "OPEN" and pr["head"] == head:
             self.review(number)
 
+    def label(self, number, name):
+        """#`number` is given the label `name`."""
+        pr = self.prs[number]
+        if name not in pr["labels"]:
+            pr["labels"].append(name)
+            self.note("label", pr=number, name=name)
+
+    def unlabel(self, number, name):
+        """The label `name` is taken off #`number`."""
+        pr = self.prs[number]
+        if name in pr["labels"]:
+            pr["labels"].remove(name)
+            self.note("unlabel", pr=number, name=name)
+
     def close(self, number):
         """#`number` is closed without merging."""
         pr = self.prs.get(number)
