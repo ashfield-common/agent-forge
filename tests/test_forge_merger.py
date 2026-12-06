@@ -875,6 +875,17 @@ class Decide(RepoCase):
         self.assertEqual(self.decide(main_tip=self.repo.main_tip()),
                          {"action": "UPDATE"})
 
+    def test_a_head_already_on_main_is_never_updated(self):
+        # agent-forge #784: a train took it and GitHub hasn't marked it
+        # merged yet; main has moved on since.
+        self.repo.branch("main")
+        self.repo.merge(self.head)
+        self.repo.push("main")
+        self.advance_main("m3.txt")
+        self.assertEqual(self.decide(main_tip=self.repo.main_tip()), {
+            "action": "SKIP", "reason": m.LANDED_REASON % m.MAIN})
+        self.assertEqual(self.github.writes, [])
+
     def test_a_conflict_with_main_goes_to_the_author(self):
         self.advance_main("f.txt", "main's own line\n")
         got = self.decide(main_tip=self.repo.main_tip())
@@ -1415,8 +1426,23 @@ class TrainMerge(TrainSetup):
         self.assertIn("* #5 at %s: five" % self.approved[:10],
                       self.github.writes[1][2]["body"])
 
-    def test_a_member_github_does_not_mark_merged_goes_on_its_own(self):
-        self.assertEqual(self.merge(merged=(5,)), ([5], [6]))
+    def test_a_member_github_has_not_marked_merged_yet_has_landed(self):
+        # agent-forge #784: GitHub marks members merged some time after
+        # the train's merge; #6's head is in the merged top, so it went
+        # in, and "each goes on its own" would UPDATE it for nothing.
+        self.assertEqual(self.merge(merged=(5,)), ([5, 6], []))
+        self.assertTrue(any("GitHub doesn't say #6 merged yet, but its "
+                            "head is in #900's top: landed" in line
+                            for line in self.lines), self.lines)
+        self.assertNotIn("each goes on its own", self.lines[-1])
+
+    def test_a_member_not_in_the_top_goes_on_its_own(self):
+        real = m.is_ancestor
+        with mock.patch.object(m, "is_ancestor", lambda repo, old, new,
+                               run=m.sh: False if old == self.other
+                               else real(repo, old, new, run)):
+            self.assertEqual(self.merge(merged=(5,)), ([5], [6]))
+        self.assertIn("each goes on its own", self.lines[-1])
         self.assertIn("#6", self.lines[-1])
 
     def test_a_refused_merge_closes_the_train_and_falls_back(self):

@@ -3669,6 +3669,12 @@ def fetch_open_issues(github):
     return set(got or [])
 
 
+# agent-forge #784: a pull request whose head is already on the default
+# branch has landed; GitHub marks it merged in its own time.
+LANDED_REASON = ("its head is already on %s; waiting for GitHub to mark "
+                 "it merged")
+
+
 def decide(pr, approval, repo, main_tip, github, env, run=sh, below=(),
            regenerated=None, now=None, restack=None):
     """The action for one eligible pull request, as a dictionary with
@@ -3690,6 +3696,11 @@ def decide(pr, approval, repo, main_tip, github, env, run=sh, below=(),
                 % fetched.stderr.strip()}
     if git(repo, "rev-parse", PR_REF % number, run=run).stdout.strip() != head:
         return {"action": "SKIP", "reason": "the head moved while reading"}
+    if is_ancestor(repo, head, main_tip, run):
+        # agent-forge #784: it has landed (a train took it) and GitHub
+        # hasn't marked it merged yet. An UPDATE now would merge main
+        # into a head already in it, so GitHub could never mark it.
+        return {"action": "SKIP", "reason": LANDED_REASON % MAIN}
     approved = (approval.get("commit") or {}).get("oid")
     if not approved:
         return back(approver, "the approval names no commit")
@@ -9233,7 +9244,9 @@ def train_merge(repo, state_dir, entries, queue, main_tip, check_state,
     the default branch, so GitHub marks it merged. A member based on
     another's branch is retargeted to the default branch first, or
     GitHub wouldn't. Returns (merged, unmerged): the members GitHub says
-    are merged, and the rest, left to the usual path; ([], members)
+    are merged, or whose heads are in the merged top though GitHub
+    hasn't said so yet (agent-forge #784), and the rest, left to the
+    usual path; ([], members)
     when the train didn't go in, with the reason said. `note`, a dict,
     is given `top`, the commit the train's pull request is pinned to,
     and `pr`, the train's own pull request, once it is opened.
@@ -9383,6 +9396,19 @@ def train_merge(repo, state_dir, entries, queue, main_tip, check_state,
             break
         if k + 1 < TRAIN_POLLS:
             sleep(TRAIN_POLL_S)
+    heads = {e["pr"]: e["head"] for e in entries}
+    landed = [n for n in unmerged if is_ancestor(repo, heads[n], top, run)]
+    if landed:
+        # agent-forge #784: GitHub marks a member merged some time after
+        # the train's merge. Its head is in the merged top, so it has
+        # landed; "each goes on its own" would UPDATE it, and GitHub
+        # could never mark it merged then.
+        out("TRAIN-MERGE %s: GitHub doesn't say %s merged yet, but %s in "
+            "#%d's top: landed" % (
+                span, ", ".join("#%d" % n for n in landed),
+                "its head is" if len(landed) == 1 else "their heads are",
+                number))
+        unmerged = [n for n in unmerged if n not in landed]
     merged = [n for n in numbers if n not in unmerged]
     out("TRAIN-MERGE %s: merged %d as #%d (%s)%s" % (
         span, len(merged), number, short(top),
