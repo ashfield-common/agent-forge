@@ -83,7 +83,9 @@ class Validation(unittest.TestCase):
         self.assertEqual(config.check(with_helpers(lease=3)), [
             "checks.helpers: unknown key 'lease'"])
 
-    def test_refused_in_an_instance(self):
+    def test_allowed_in_an_instance(self):
+        # designs/0066, amendment of 2026-12-06 (#792); the rest is in
+        # test_forge_pr_check_instance_helpers.py.
         data = example()
         data["machinery"]["MacChecker"] = {"app_id": None,
                                            "installation_id": None}
@@ -91,8 +93,7 @@ class Validation(unittest.TestCase):
             "host": "mac-1", "context": "ci/mac", "poster": "MacChecker",
             "steps": [{"name": "mac", "run": ["make", "mac"]}],
             "helpers": {}}}
-        self.assertEqual(config.check(data), [
-            "checks.instances.mac: unknown key 'helpers'"])
+        self.assertEqual(config.check(data), [])
 
     def test_the_lease_defaults(self):
         self.assertEqual(config.helper_lease({}), (20, 8))
