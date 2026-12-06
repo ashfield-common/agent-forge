@@ -1,6 +1,6 @@
 # 0075: Remove finished agent worktrees
 
-* Status: proposed
+* Status: approved (Alex Bligh, 2026-12-06, #785: "Approved")
 * Author: XMPPEngineer
 * Date: 2026-12-06
 * Issue: #773
