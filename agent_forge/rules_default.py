@@ -135,7 +135,12 @@ Issues:
     under the owner's login, not the owner;
 11. waiting on the owner otherwise: nobody's;
 12. `Owner:<Name>` and a comment by anyone but Name newer than Name's
-    last comment: Name's;
+    last comment: Name's. When the issue's newest `Defer-until:`, by
+    anyone, is in that comment or a later text (a body edited since
+    counts) and is still to come, the line ends "(deferred until
+    <time>)" and the turn is deferred: rule 15 neither reminds of it
+    nor counts it. Once that time has passed, rule 12 steps aside for
+    rule 24, whose event is the deferral's time (designs/0074);
 13. no `Owner:` label, and a comment by the owner newer than the issue
     author's last comment: the author's, with rule 10's exception. The
     owner usually takes the waiting label off when answering, which
@@ -238,7 +243,8 @@ agents with nothing to do (off without it):
     entry of its session name, for at least `idle_minutes`, default 10;
     with `shell_minutes` set, an entry `shell` for at least that long
     counts too: its turn has ended and only a background task it started
-    still runs), with no turn from rules 0a-14, which owns an actionable issue: the
+    still runs), with no turn from rules 0a-14 (a deferred rule 12
+    turn doesn't count), which owns an actionable issue: the
     agent's, offered the oldest such issue by creation. An issue is
     actionable when it is labelled `Owner:<Name>`, is waiting neither
     on the owner nor on someone outside (nor, with
@@ -1398,12 +1404,36 @@ def deferred_until(pr):
     or it is not a time. A body edited after a comment's line is the
     newer text (agent-forge #522: an expired comment's line outranked a
     later body edit, and the issue was offered as unstarted)."""
+    return deferral_written(pr)[1]
+
+
+def deferral_written(item):
+    """(when the text holding the newest `Defer-until:` line was written,
+    as `texts_of` dates it; the line's time, as `deferred_until` reads
+    it), or (None, None) when there is no such line."""
     latest = None
-    for _, text in merger.texts_of(pr):
+    for when, text in merger.texts_of(item):
         found = merger.DEFER_ANY_RE.findall(merger.markers_of(text))
         if found:
-            latest = found[-1]
-    return None if latest is None else merger.parse_defer(latest)
+            latest = (when, found[-1])
+    if latest is None:
+        return None, None
+    return latest[0], merger.parse_defer(latest[1])
+
+
+def deferring(issue, comment, ctx):
+    """Designs/0074: the time a rule 12 comment defers its issue to, or
+    None. It does when the issue's newest `Defer-until:`, whoever wrote
+    it, is in `comment` or in a later text (a body edited after it
+    counts), so the deferral is the newest word. Without `ctx` nothing
+    is deferred."""
+    if ctx is None:
+        return None
+    written, until = deferral_written(issue)
+    if until is None or not written or \
+            written < (comment.get("createdAt") or ""):
+        return None
+    return until
 
 
 # --- issues -----------------------------------------------------------------
@@ -1444,10 +1474,20 @@ def route_issue(issue, roster, ctx=None):
                   and (c.get("createdAt") or "") > theirs]
         if others:
             newest = max(others, key=lambda c: c.get("createdAt") or "")
-            return turn(n, owner, 12, newest["createdAt"],
-                        "has a comment by %s (comment %s)" % (
-                            roster.who(author_of(newest)),
-                            newest.get("databaseId")))
+            until = deferring(issue, newest, ctx)
+            # Designs/0074: once a deferring comment's time has passed,
+            # rule 12 steps aside for rule 24, whose event is that time.
+            if until is None or until > ctx.when:
+                d = turn(n, owner, 12, newest["createdAt"],
+                         "has a comment by %s (comment %s)%s" % (
+                             roster.who(author_of(newest)),
+                             newest.get("databaseId"),
+                             " (deferred until %s)" % until.astimezone(
+                                 datetime.timezone.utc).strftime(STAMP)
+                             if until is not None else ""))
+                if until is not None:
+                    d["deferred"] = True
+                return d
     # Rule 13: the owner usually takes the waiting label off when
     # answering, which ends rule 10.
     if not owner:
@@ -2000,7 +2040,9 @@ def idle_offers(ctx, skip=()):
         if agent in skip or not ctx.roster.is_agent(agent) \
                 or not ctx.roster.offered(agent):
             continue
-        turns = turns_of(agent, ctx)
+        # A rule 12 turn on a deferring comment (designs/0074) wakes the
+        # owner once, but is neither reminded nor holds back an offer.
+        turns = [t for t in turns_of(agent, ctx) if not t.get("deferred")]
         # Only turns the last sending run already had (`ctx.previous`),
         # so woken for: a new one's own wake tells it, in this run.
         told = [t for t in turns if already_decided(agent, t, ctx)]
