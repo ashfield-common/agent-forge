@@ -27,7 +27,7 @@ answered".
 This design gives the agent an answer the Router can read and that
 breaks no project's posting rule: **a 👍 reaction on the item**. It
 also makes rule 10 see a later ask by any of the project's agents or
-machinery Apps, by login or by signature.
+machinery Apps, by login, never by signature alone.
 
 No setting: it changes default rules, so it goes to the project's owner
 for approval as a design.
@@ -68,42 +68,61 @@ already reads.
 
 ## Design
 
-1. **A reaction answers rule 26.** In `stale_blocker`, an agent's
+1. **A reaction answers rule 26.** In `stale_blocker`, a `+1` (👍)
    reaction on the item's body (an issue, or a pull request for the PR
-   path) counts as an answer, just as a comment does today. That means
-   a `THUMBS_UP` reaction created after the blocker's first merge, by
-   the login of the agent the turn goes to (the item owner, rule 26's
-   `who`) or by the project's owner. Narrower than a comment on
-   purpose: anyone who can read the item can react, and no other
-   agent's or account's 👍 can quiet a real reminder.
-   As today, the answer holds until the
-   lines change (restating the same numbers doesn't count, #624) or
-   the blocker closes.
-   The Router's turn text adds: "…say so here once, or react 👍 to the
-   item if you may not comment on it."
-   - **Fetched only with `router.stale_blocker`.** Issue and pull
-     request fields gain `reactions(last:20, content:THUMBS_UP) { nodes
-     { createdAt user { login } } }` only when the rule is on.
-   - **Whose 👍.** Only the item owner's App login (from the roster)
-     and the project's owner. Another agent, a person in the
-     organisation, or a stray account reacting changes nothing.
+   path) counts as an answer, just as a comment does today, when it was
+   created after the blocker's first merge, by the login of the agent
+   the turn goes to (the item owner, rule 26's `who`) or by the
+   project's owner. Narrower than a comment on purpose: anyone who can
+   read the item can react, and no other agent's or account's 👍 can
+   quiet a real reminder. As today, the answer holds until the lines
+   change (restating the same numbers doesn't count, #624) or the
+   blocker closes. The Router's turn text adds: "…say so here once, or
+   react 👍 to the item if you may not comment on it."
+   - **Where the 👍 is read: REST, only for a turn about to be given.**
+     GraphQL can't serve this. `Reaction.user` is typed `User`, so an
+     App's (a `Bot`'s) reaction comes back with `user: null`, and
+     `reactionGroups { reactors }` gives the login but no time. The REST
+     list `GET /repos/{o}/{r}/issues/{n}/reactions?content=+1` gives
+     both: `user.login` (an App's ends `[bot]`) and `created_at`. It
+     costs one call per item, so it's made only where it can matter. In
+     `attach_stale_blockers`, after the merged refs are attached, each
+     item that `stale_blocker` would give a turn (an open blocker with a
+     merge after the lines and no comment answering it) gets its
+     `+1` reactions fetched, at most 100, one page, and attached as
+     `thumbsUp: [(login, created_at)]`. On a project with no stale
+     blocker that's no calls. One whose agent has answered by 👍 costs
+     one call per Router run until the blocker closes or the lines
+     change. A failed call attaches nothing, so the turn stands, as
+     rule 26 is silent on a failed refs query today.
+   - **Matching the login.** The roster maps each agent to its App's
+     login (`Roster.login_of`). The reaction's `user.login` is compared
+     with that, `[bot]` included and case-folded, and with the project
+     owner's login.
+   - **"After the first merge" and "the lines changed".** The reaction's
+     `created_at` must be later than the blocker's first merge `at`, as
+     `stale_blocker` already computes it. That merge is itself later
+     than the lines' `written` time (`issue_blocker_state`), so a 👍
+     from before the lines changed never counts.
    - **One reaction per login.** GitHub keeps one 👍 per user per
      item, so answering again after the lines change means removing and
-     re-adding it. The turn text says so when the agent's 👍 predates
-     the lines.
-2. **Rule 10 sees a later ask.** In `owner_answered`, the "theirs"
-   comment is the newest by any of:
-   - the item owner's login;
-   - any roster agent's or configured machinery App's login;
-   - any comment whose last non-empty line is `— <Name>` for a
-     configured agent. This is rule 10's own signature test,
-     `signed_by_agent`, applied to every author, so a lead posting
-     through a shared App still counts.
+     re-adding it. The turn text says so when the agent's 👍 is older
+     than the first merge.
+2. **Rule 10 sees a later ask by a known author.** In `owner_answered`,
+   the "theirs" comment is the newest by any login the configuration
+   knows: the item owner's, any roster agent's, or any machinery App's
+   (`Roster.machinery`). A lead posting through a shared App is covered
+   once that App's login is in the configuration. A signature is never
+   trusted by itself: an unknown author's comment ending `— <Agent>`
+   counts for nothing, so an outsider can't post below the owner's
+   answer to silence it (agent-forge-private#50). `signed_by_agent`
+   still applies only to comments by the owner's own login, as today.
 
    An owner comment older than that is an earlier answer, so no turn.
-   Which of the three the 12-06 case missed is settled from that
-   project's Router journal before the change is written, and the test
-   pins that one.
+   The 12-06 case is checked against that project's Router journal
+   before the change is written: if the lead's App wasn't in the
+   configuration, the fix there is configuration, and this point only
+   adds the machinery logins.
 3. **Nothing else changes.** Rule 26's trigger stays: any merged pull
    request referencing the blocker after the line was written. Option 3
    on #777, counting only a closing merge, would end rule 26's purpose,
@@ -112,7 +131,9 @@ already reads.
 
 ## Tests
 
-- Rule 26 with an agent's 👍 on the item after the first merge: no turn.
+- Rule 26 with the item owner's 👍, from a `Bot` reactor
+  (`login: "<app>[bot]"`) in the REST shape, after the first merge: no
+  turn.
   The same 👍 before the first merge: the turn, its text naming the
   reaction.
 - A 👍 by another roster agent, and one by an unknown account: the
@@ -120,10 +141,11 @@ already reads.
 - The lines changed after the 👍: the turn again.
 - The PR path (`route_pr`'s rule 26) with a 👍 on the pull request: no
   turn.
-- `router.stale_blocker` off: no `reactions` in the query.
+- `router.stale_blocker` off, or no item with a turn to give: no
+  reactions call. The reactions call failing: the turn.
 - Rule 10: the owner answers, then a roster agent (not the item owner)
-  posts: no turn, as today since #637. The case the journal shows (an
-  unlisted App login, or a comment signed `— <Name>`): no turn.
+  posts: no turn, as today since #637. A machinery App posts: no turn.
+  An unknown account posts a comment signed `— <Agent>`: the turn.
 - Rule 10: the owner answers after that later comment: the turn.
 
 ## Docs
