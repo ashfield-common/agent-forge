@@ -4,7 +4,9 @@ Each host writes one ref, `refs/forge/check/<host>`: a commit with no
 parent holding one JSON file, moved with `force` on every write, so it
 never builds up history. The home host's holds `queue.json`, the heads
 waiting in its order; a helper's holds `records.json`, its verdicts and
-the heads it runs. Only the host a ref names writes it.
+the heads it runs. Only the host a ref names writes it. An instance's
+hosts (checks.instances.<name>.helpers) write
+`refs/forge/check-<name>/<host>` instead (`instance_prefix`).
 
 Everything goes through GitHub's git data API as the poster's App,
 which needs *Contents: write* for the writes. A ref's commit date is
@@ -31,13 +33,22 @@ def ref_path(repo, host):
     return "/repos/%s/git/refs/forge/check/%s" % (repo, host)
 
 
-def write(token, repo, host, name, data, call=github.api_call):
-    """Point `refs/forge/check/<host>` at a new parentless commit whose
-    tree holds `name` with `data` as JSON. Returns (commit sha, None,
-    written), `written` the commit's date (GitHub's time, or None), or
-    (None, why, None) when GitHub refused a step."""
+def instance_prefix(instance):
+    """The refs an instance's hosts share (designs/0066, amendment of
+    2026-12-06): `refs/forge/check-<instance>/<host>`, apart from the
+    main check's, since a host may serve both."""
+    return "%scheck-%s/" % (FORGE, instance)
+
+
+def write(token, repo, host, name, data, call=github.api_call,
+          prefix=PREFIX):
+    """Point `<prefix><host>` (`refs/forge/check/<host>` by default) at
+    a new parentless commit whose tree holds `name` with `data` as JSON.
+    Returns (commit sha, None, written), `written` the commit's date
+    (GitHub's time, or None), or (None, why, None) when GitHub refused
+    a step."""
     text = json.dumps(data, sort_keys=True, indent=1) + "\n"
-    return write_files(token, repo, PREFIX + host, {name: text},
+    return write_files(token, repo, prefix + host, {name: text},
                        "%s from %s" % (name, host), call)
 
 
@@ -131,11 +142,13 @@ def listed(token, repo, call=github.api_call):
     return matching(token, repo, PREFIX, call)
 
 
-def head(token, repo, host, call=github.api_call):
-    """The commit sha `refs/forge/check/<host>` points at, None when
-    there is no such ref, or False when GitHub can't be read."""
-    status, ref = github.rest(token, "GET", "/repos/%s/git/ref/forge/check/%s"
-                              % (repo, host), None, call)
+def head(token, repo, host, call=github.api_call, prefix=PREFIX):
+    """The commit sha `<prefix><host>` (`refs/forge/check/<host>` by
+    default) points at, None when there is no such ref, or False when
+    GitHub can't be read."""
+    status, ref = github.rest(token, "GET", "/repos/%s/git/ref/%s%s"
+                              % (repo, prefix[len("refs/"):], host), None,
+                              call)
     if status == 404:
         return None
     if status != 200 or not isinstance(ref, dict):

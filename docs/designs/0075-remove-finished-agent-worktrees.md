@@ -1,6 +1,6 @@
 # 0075: Remove finished agent worktrees
 
-* Status: proposed
+* Status: approved (Alex Bligh, 2026-12-06, https://github.com/ashfield-common/agent-forge/issues/785#issuecomment-7461757179)
 * Author: XMPPEngineer
 * Date: 2026-12-06
 * Issue: #773

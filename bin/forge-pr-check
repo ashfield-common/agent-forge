@@ -480,6 +480,14 @@ date plus a lease, and kept as `helper_running`, which the Merger's
 `load_check_state` adds to `running`; a red hand-back takes a helper's
 failed steps from its record's `tails`.
 
+**An instance's own helpers** (`checks.instances.<name>.helpers`;
+designs/0066, amendment of 2026-12-06) share that instance's queue the
+same way: the home host is the block's `host`, claims and verdicts are
+in the instance's context and post as its poster, the refs are
+`refs/forge/check-<name>/<host>` (`REFS_PREFIX`), and a helper's block
+may set its own `lock`. Top-level `checks.helpers` play no part in an
+instance.
+
 When a head of the Merger's own pull request is held for its batch's
 top (below), that top goes first instead, before every other waiting
 head: its run is the one the next merge waits on.
@@ -1595,6 +1603,9 @@ HELPERS = None
 # this host's role: None at home, else the helper's name.
 HOME_HOST = ""
 HELPER = None
+# The prefix of the refs the check's hosts share: refs/forge/check/ for
+# the main check, refs/forge/check-<instance>/ for an instance's.
+REFS_PREFIX = check_refs.PREFIX
 # POSTER's App's login, whose statuses count.
 POSTER_LOGIN = ""
 # A helper skips a published queue older than this many leases.
@@ -1694,7 +1705,7 @@ def configure(project, instance=None):
     global QUICK_CONTEXT, QUICK_SLOTS, TIERS, ALL_STEPS, MERGE_ONLY
     global LOWER_LAYERS_FIRST
     global QUICK_STOP_ON_RED
-    global HELPERS, TOOLCHAIN, HOME_HOST, HELPER, POSTER_LOGIN
+    global HELPERS, TOOLCHAIN, HOME_HOST, HELPER, POSTER_LOGIN, REFS_PREFIX
     global WRITE_REFUSED_ALERT, WRITE_LOG
     INSTANCE = instance
     HELPER = None
@@ -1707,9 +1718,12 @@ def configure(project, instance=None):
     REPO_SLUG, MAIN = project.repo, project.default_branch
     CONFIG_PATH = project.path
     STATUS_CONTEXT = checks.get("context", DEFAULT_CONTEXT)
-    # designs/0066; the configuration refuses it in an instance's block.
-    HELPERS = checks.get("helpers") if instance is None \
-        and isinstance(checks.get("helpers"), dict) else None
+    # designs/0066. An instance's are its block's own, never inherited
+    # (amendment of 2026-12-06), and share refs of their own.
+    HELPERS = checks.get("helpers") \
+        if isinstance(checks.get("helpers"), dict) else None
+    REFS_PREFIX = check_refs.PREFIX if instance is None \
+        else check_refs.instance_prefix(instance)
     TOOLCHAIN = tuple(tuple(argv) for argv in (HELPERS or {}).get(
         "toolchain", ()))
     _TOOLCHAIN_DIGESTS.clear()
@@ -5037,6 +5051,13 @@ def host_name(environ=None):
     return environ.get("FORGE_PR_CHECK_HOST") or socket.gethostname()
 
 
+def helpers_where():
+    """Where this check's helpers are configured: checks.helpers.hosts,
+    or an instance's checks.instances.<name>.helpers.hosts."""
+    return "checks.%shelpers.hosts" % (
+        "" if INSTANCE is None else "instances.%s." % INSTANCE)
+
+
 def role_of(name):
     """designs/0066: "home" for the home host (without checks.helpers,
     every host), a helper's name for a host checks.helpers.hosts lists,
@@ -5057,15 +5078,19 @@ def become_helper(name):
     cache_limit and memory_max over checks', its name in what it posts,
     and none of the home host's own work: no predictions, no default
     branch runs, no fast lane, no warm-ups, no records or reuse, no
-    labels or issues. It runs heads from the home host's queue only."""
+    labels or issues. It runs heads from the home host's queue only. In
+    an instance (designs/0066, amendment of 2026-12-06), the block's
+    `lock` is this host's own, over the instance's."""
     global HELPER, HOST, SLOTS, CACHES, CACHE_LIMIT, MEMORY_MAX
     global TEST_AHEAD, MERGER_FIRST, DEPENDS, MAIN_EVERY, MAIN_NEWEST
     global WARM_PATHS, FAST_LANE_S, STEP_ALERT, MAIN_RED_ISSUE, RERUN_LABEL
     global FLAKE_ISSUE, REUSE_AGE, FRESH_WAIT, MERGER_CPU_WEIGHT
     global MAIN_CPU_WEIGHT, DOCKER_SLICES, RETRY_RED, STOP_SPENT, QUICK_SLOTS
-    global SUSPECTS_OWN_FIRST
+    global SUSPECTS_OWN_FIRST, HOST_LOCK
     block = (HELPERS.get("hosts") or {}).get(name) or {}
     HELPER, HOST = name, name
+    if INSTANCE is not None and isinstance(block.get("lock"), dict):
+        HOST_LOCK = dict(block["lock"])
     SLOTS = block.get("slots", SLOTS)
     CACHES = dict(block.get("caches", CACHES))
     if "cache_limit" in block:
@@ -5102,7 +5127,7 @@ class Refs:
         if not tok:
             return None, "could not mint %s's token" % POSTER, None
         return check_refs.write(tok, REPO_SLUG, claim_host(), name, data,
-                                self.call)
+                                self.call, prefix=REFS_PREFIX)
 
     def statuses(self, sha):
         """The newest page of sha's statuses, or None."""
@@ -5121,7 +5146,8 @@ class Refs:
         tok = self.token()
         if not tok:
             return None
-        commit = check_refs.head(tok, REPO_SLUG, host, self.call)
+        commit = check_refs.head(tok, REPO_SLUG, host, self.call,
+                                 prefix=REFS_PREFIX)
         if not commit:
             return None
         if commit == known:
@@ -5611,7 +5637,7 @@ def publish_queue(state_dir, refs, merger_dir, when, out=print, busy=()):
         "host": claim_host(), "heads": items, "published": iso(when)})
     if commit is None:
         out("QUEUE-PENDING: could not write %s%s: %s"
-            % (check_refs.PREFIX, claim_host(), why))
+            % (REFS_PREFIX, claim_host(), why))
         return False
     with state_lock(state_dir):
         state = load(state_dir)
@@ -5619,7 +5645,7 @@ def publish_queue(state_dir, refs, merger_dir, when, out=print, busy=()):
                                     "commit": commit}
         save(state_dir, state)
     out("QUEUE-PUBLISHED: %d head%s to %s%s"
-        % (len(items), "" if len(items) == 1 else "s", check_refs.PREFIX,
+        % (len(items), "" if len(items) == 1 else "s", REFS_PREFIX,
            claim_host()))
     return True
 
@@ -5700,7 +5726,7 @@ def publish_records(state_dir, refs, fields, when, out=print):
     commit, why, written = refs.write(RECORDS_FILE, data)
     if commit is None:
         out("RECORD-PENDING: could not write %s%s: %s"
-            % (check_refs.PREFIX, claim_host(), why))
+            % (REFS_PREFIX, claim_host(), why))
         return
     skew = abs((when - written).total_seconds()) if written else 0
     with state_lock(state_dir):
@@ -5772,8 +5798,8 @@ def helper_tick(state_dir, token, run=sh, spawn=None, out=print,
         # designs/0071: its own red runs' files; the home host prunes.
         publish_results(state_dir, results, set(current), out)
     if draining():
-        out("DRAINING: checks.helpers.hosts.%s.drain; %d running, claiming "
-            "nothing new" % (HELPER, len(busy)))
+        out("DRAINING: %s.%s.drain; %d running, claiming nothing new"
+            % (helpers_where(), HELPER, len(busy)))
         return 0
     if skew:
         out("CLOCK-SKEW: this host's clock is %ds from GitHub's; claiming "
@@ -5788,13 +5814,13 @@ def helper_tick(state_dir, token, run=sh, spawn=None, out=print,
         return 0
     got = refs.read(HOME_HOST, QUEUE_FILE) if refs is not None else None
     if got is None or not isinstance(got[1], dict):
-        out("NO-QUEUE: could not read %s%s" % (check_refs.PREFIX, HOME_HOST))
+        out("NO-QUEUE: could not read %s%s" % (REFS_PREFIX, HOME_HOST))
         return 0
     _, queue_, written = got
     if written is None \
             or when - written > QUEUE_STALE_LEASES * lease_every():
         out("QUEUE-STALE: %s%s was written %s; taking nothing"
-            % (check_refs.PREFIX, HOME_HOST,
+            % (REFS_PREFIX, HOME_HOST,
                iso(written) if written else "at an unknown time"))
         return 0
     picks = []
@@ -12082,11 +12108,12 @@ def main(argv=None, run=sh, spawn=spawn_worker, out=print, environ=None,
     configure(project, args.instance)
     global MERGER_DIR_ARG, NIGHTLY_FIXES, TOOLCHAIN_CWD
     TOOLCHAIN_CWD = repo
-    # designs/0066: the home host, a helper, or neither.
-    role = role_of(host_name(environ)) if args.instance is None else "home"
+    # designs/0066: the home host, a helper, or neither; for an
+    # instance, by its own block's helpers (amendment of 2026-12-06).
+    role = role_of(host_name(environ))
     if role is None:
         out("NOT-A-CHECK-HOST: %s is neither the home host (%s) nor in "
-            "checks.helpers.hosts" % (host_name(environ), HOME_HOST))
+            "%s" % (host_name(environ), HOME_HOST, helpers_where()))
         return 2
     if role != "home":
         become_helper(role)

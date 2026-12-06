@@ -320,7 +320,7 @@ INSTANCE_INHERITED = ("slots", "memory_max", "cpu_weight", "cpu_quota",
                       "write_refused_alert")
 INSTANCE_BLOCK_ONLY = ("depends", "tracer", "depends_minutes", "fast_lane",
                        "reuse", "fresh", "main", "main_red_issue",
-                       "publish_results")
+                       "publish_results", "helpers")
 INSTANCE_CHECKS_ONLY = ("first_authors", "merger_first",
                         "merger_cpu_weight", "main_cpu_weight",
                         "docker_slices", "flake_issue", "quick",
@@ -1488,8 +1488,8 @@ def _check_checks(checks, data, problems, where="checks"):
         _check_quick(checks, data, problems)
     if isinstance(checks.get("merge_only"), dict) and where == "checks":
         _check_merge_only(checks, problems)
-    if isinstance(checks.get("helpers"), dict) and where == "checks":
-        _check_helpers(checks["helpers"], data, problems)
+    if isinstance(checks.get("helpers"), dict):
+        _check_helpers(checks["helpers"], data, problems, where)
     if isinstance(checks.get("warm"), dict):
         _check_warm(checks, problems, where)
     if isinstance(checks.get("reuse"), dict):
@@ -1901,14 +1901,7 @@ def _check_instances(instances, data, problems):
                     + INSTANCE_BLOCK_ONLY + INSTANCE_ONLY + ("lock",):
                 problems.append("%s: unknown key %r" % (where, key))
         if "lock" in block:
-            lock = block["lock"]
-            if _fields(where + ".lock", lock, INSTANCE_LOCK, problems):
-                if not lock.get("dir"):
-                    problems.append("%s.lock: missing 'dir'" % where)
-                if _is(lock.get("wait_minutes"), int) \
-                        and lock["wait_minutes"] < 1:
-                    problems.append("%s.lock.wait_minutes must be at least 1"
-                                    % where)
+            _check_lock(block["lock"], where, problems)
         for key in ("context", "steps"):
             if key not in block:
                 problems.append("%s: missing %r" % (where, key))
@@ -1918,6 +1911,16 @@ def _check_instances(instances, data, problems):
                if k in INSTANCE_OWN + INSTANCE_INHERITED + INSTANCE_BLOCK_ONLY
                + INSTANCE_ONLY and k != "host"}
         _check_checks(own, data, problems, where)
+
+
+def _check_lock(lock, where, problems):
+    """An instance's `lock` (or one of its helpers'), in block `where`."""
+    if _fields(where + ".lock", lock, INSTANCE_LOCK, problems):
+        if not lock.get("dir"):
+            problems.append("%s.lock: missing 'dir'" % where)
+        if _is(lock.get("wait_minutes"), int) and lock["wait_minutes"] < 1:
+            problems.append("%s.lock.wait_minutes must be at least 1"
+                            % where)
 
 
 def gated_instances(data):
@@ -2167,13 +2170,16 @@ def _check_fast_lane(checks, problems, section="checks"):
         problems.append("%s.max_seconds must be at least 1" % where)
 
 
-def _check_helpers(helpers, data, problems):
-    """checks.helpers (designs/0066): the lease and its renewal, the
-    toolchain commands, and each helper host's block, whose keys are
-    the same as `checks`' own. A helper can't be the home host, and a
-    lease must outlast its renewal, or every claim would lapse between
-    two renewals."""
-    where = "checks.helpers"
+def _check_helpers(helpers, data, problems, checks_at="checks"):
+    """checks.helpers (designs/0066), or an instance's (`checks_at` its
+    block, checks.instances.<name>; designs/0066, amendment of
+    2026-12-06): the lease and its renewal, the toolchain commands, and
+    each helper host's block, whose keys are the same as `checks`' own,
+    and in an instance's a `lock` too, the helper's own. A helper can't
+    be the home host (an instance's: its `host`), and a lease must
+    outlast its renewal, or every claim would lapse between two
+    renewals."""
+    where = checks_at + ".helpers"
     if not _fields(where, helpers, HELPERS, problems):
         return
     for key in ("lease_minutes", "renew_minutes"):
@@ -2190,6 +2196,12 @@ def _check_helpers(helpers, data, problems):
                 problems.append("%s.toolchain[%d] must be a command, a "
                                 "list of non-empty strings" % (where, i))
     home = data.get("host", "")
+    instance = checks_at != "checks"
+    if instance:
+        block = ((data.get("checks") or {}).get("instances") or {}).get(
+            checks_at.rsplit(".", 1)[-1])
+        if isinstance(block, dict) and isinstance(block.get("host"), str):
+            home = block["host"]
     for name, block in sorted((helpers.get("hosts") or {}).items()
                               if isinstance(helpers.get("hosts"), dict)
                               else ()):
@@ -2199,9 +2211,12 @@ def _check_helpers(helpers, data, problems):
         if name == home:
             problems.append("%s: the home host (host) can't be its own "
                             "helper" % at)
-        if not _fields(at, block, HELPER_HOST, problems):
+        if not _fields(at, block, dict(HELPER_HOST, lock=dict)
+                       if instance else HELPER_HOST, problems):
             continue
-        own = {k: v for k, v in block.items() if k != "drain"}
+        if instance and isinstance(block.get("lock"), dict):
+            _check_lock(block["lock"], at, problems)
+        own = {k: v for k, v in block.items() if k not in ("drain", "lock")}
         _check_checks(own, data, problems, at)
 
 
