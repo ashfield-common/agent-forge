@@ -45,15 +45,38 @@ what it left behind, by owner.
       newest atime and mtime of its files, git data excluded, as the
       cache pass reads them).
    2. **Unused:** no process has its working directory, or a file
-      open, inside it (rule 1 of the cache pass).
-   3. **Clean:** `git status --porcelain --untracked-files=all` prints
-      nothing, so there are no changes, no untracked files, and no
-      unresolved merge or rebase in progress.
-   4. **Its commits are safe:** HEAD is reachable from a remote-tracking
-      branch (`git branch -r --contains HEAD` prints something), so
-      nothing committed only here is lost. A detached HEAD qualifies
-      the same way. Stashes are shared with the main checkout, so
-      removing a tree loses none.
+      open, inside it (rule 1 of the cache pass), and no agent in the
+      supervisor's records has it as its working directory, whether
+      that agent is running, idle or stopped. An agent between turns
+      has no process in its tree, but the tree is still its own.
+   3. **Clean:** `git status --porcelain --untracked-files=all
+      --ignored` prints nothing except ignored paths inside build-cache
+      directories, the ones the cache pass itself would clear (a valid
+      CACHEDIR.TAG, or a Cargo profile directory). So there are no
+      changes, no untracked files, no unresolved merge or rebase, and
+      no ignored files outside build output. `worktree remove` deletes
+      ignored files too, so a `.env`, notes or scratch data under an
+      ignored path counts as dirty and keeps the tree.
+   4. **Its commits are safe**, by either test, after a fetch:
+      - **reachable:** HEAD is reachable from a remote-tracking branch
+        (`git branch -r --contains HEAD` prints something), or
+      - **squash-merged:** the tree's branch heads a merged pull
+        request, and the change from `git merge-base HEAD <its merge
+        commit's first parent>` to HEAD has the same `git patch-id` as
+        the merge commit's own change to its first parent. That is,
+        the squash commit is exactly this tree's work, so nothing is
+        lost when the remote branch has been deleted.
+
+      A detached HEAD qualifies the same way. Stashes are shared with
+      the main checkout, so removing a tree loses none. Anything that
+      passes neither test stays and is reported as *unpushed*.
+
+      With squash merges and deleted branches, the first test alone
+      would leave most finished trees in place, so the second is what
+      makes the pass useful. The 12-05 hand cleanup's script wasn't
+      kept, so its numbers above don't show how many trees each test
+      would pass. The dry run (6) measures that before any project
+      turns the pass on.
    5. **Not locked:** `git worktree list --porcelain` doesn't show it
       `locked`.
 3. **How.** `git -C <main checkout> worktree remove <path>`, never
@@ -65,7 +88,7 @@ what it left behind, by owner.
    With it, it stops once the filesystem is under `--low-water`, so a
    host with room keeps recent trees for reuse.
 5. **What it reports.** One line per run: removed N (size), left dirty
-   M, left live L, refused R. With `--report-dirty FILE` it also writes
+   M, left unpushed U, left live L, refused R. With `--report-dirty FILE` it also writes
    the dirty trees older than DAYS, grouped by the owner the supervisor
    records for the tree, or by name prefix when there is none, so the
    project can tell each agent. A dirty tree is never touched.
@@ -98,7 +121,13 @@ Unit tests on a temporary repository with linked worktrees:
 - one old, clean and pushed (removed);
 - one with an untracked file, one with a change, and one mid-rebase
   (all stay, reported dirty);
-- one with a local-only commit (stays);
+- one with a local-only commit (stays, reported unpushed);
+- one squash-merged with its remote branch deleted, whose patch-id
+  matches the merge commit (removed), and one whose doesn't (stays);
+- one clean but holding an ignored `.env` (stays, reported dirty), and
+  one whose only ignored files are in a tagged build cache (removed);
+- one named as a stopped agent's working directory in the
+  supervisor's records (stays);
 - one locked (stays);
 - one a live process's working directory (stays);
 - one younger than DAYS (stays);
