@@ -190,7 +190,7 @@ TEST_AHEAD = {"depth": int, "max_age_hours": int, "spare_slots_only": bool,
               "own_green_to_board": bool, "left_top_covers": bool,
               "search_cuts": int, "window": dict,
               "bypass_search": bool, "wait_runs": int,
-              "urgent_spare": bool,
+              "urgent_spare": bool, "suspects_own_first": bool,
               "blocked_by": bool}
 TRAINS = ("dry-run", "live", "off")
 # agent-forge #454: the most prefixes a red batch's search runs at once.
@@ -2086,6 +2086,13 @@ def _check_test_ahead(ahead, checks, problems):
             problems.append("%s.bypass_search needs hand_back_red_suspect: "
                             "a search it ends early hands back the one "
                             "found red" % where)
+    if ahead.get("suspects_own_first") is True \
+            and ahead.get("hand_back_red_suspect") is False:
+        # designs/0073: an early red changes nothing without the
+        # hand-back.
+        problems.append("%s.suspects_own_first needs "
+                        "hand_back_red_suspect: without the hand-back a "
+                        "suspect's early red changes nothing" % where)
     if ahead.get("urgent_spare") is True:
         # designs/0070: a spare train rides behind live trains (`ahead`
         # is as it applies, defaults included).

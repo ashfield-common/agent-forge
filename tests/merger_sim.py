@@ -813,13 +813,22 @@ class SimCheck:
     done, or lets the default branch take a tree (`green` counts full
     runs only); a quick run may match a full run's tree, as the real one
     does. The quick check is modelled as finding every red the full one
-    does: a red only the full suite finds is not."""
+    does: a red only the full suite finds is not.
+
+    With `suspects_own_first` (designs/0073), each suspect in the
+    Merger's suspects.json, at the head the search holds, runs on its
+    own: a batch's cover is moved aside and the head queued (nothing is
+    posted over the cover), never held for or covered by a batch, and
+    put first among the heads, in the search's order, after the Merger's
+    own and the tops that go before heads. A cover goes back if the
+    head stops being a suspect before its run starts."""
 
     def __init__(self, world, merger_dir, slots=4, minutes=8,
                  mac_slots=1, mac_minutes=12, notice=2, later_first=None,
                  max_wait=None, stop_spent=False, background=(),
                  first_pr=None, layer_minutes=None, own_minutes=None,
-                 train_slots=0, quick_minutes=None, mac_tier="head"):
+                 train_slots=0, quick_minutes=None, mac_tier="head",
+                 suspects_own_first=False):
         """`minutes` is a run's length, or a function of (pull request
         number, whether the run is a top) giving it. With `later_first`
         (a number), runs start in `forge-pr-check`'s order rather than
@@ -879,6 +888,11 @@ class SimCheck:
         self.seen = {}
         self.runs = 0
         self.top_runs = 0
+        # designs/0073: the suspects' heads by their place in the
+        # search, and the covers moved aside for their own runs.
+        self.suspects_own_first = suspects_own_first
+        self.suspect_place = {}
+        self.covers = {}
 
     def post(self, sha, state, description, context=CONTEXT):
         w = self.world
@@ -987,6 +1001,12 @@ class SimCheck:
                                   {"sha": top["sha"], "tree": top["tree"],
                                    "pr": top["pr"], "top": True})
         self.heads(batches)
+        if self.suspect_place:
+            # Tops first, then the suspects' own heads, then the rest.
+            last = len(self.suspect_place)
+            self.queue.sort(key=lambda r: (not r["top"], 0 if r["top"]
+                                           else self.suspect_place.get(
+                                               r["sha"], last)))
         while self.queue and len(self.running) < self.slots:
             run = self.queue.pop(0)
             run["done"] = now + self.length(run["pr"], run["top"])
@@ -1132,10 +1152,55 @@ class SimCheck:
             if not self.top_done(t):
                 return {"sha": t["sha"], "tree": t["tree"], "pr": t["pr"],
                         "top": True}
+        # designs/0073: a suspect's own head is an ordinary head that
+        # goes first among them.
+        suspects = sorted((r for r in heads
+                           if r["sha"] in self.suspect_place),
+                          key=lambda r: self.suspect_place[r["sha"]])
+        if suspects:
+            return suspects[0]
         return heads[0] if heads else None
+
+    def own_suspects(self):
+        """designs/0073: the suspects' heads by their place in the
+        Merger's search ({sha: place}), with their covers moved aside
+        and their heads queued; a cover put back once its head is no
+        longer a suspect and its run hasn't started, and dropped once
+        the head has its own verdict."""
+        w = self.world
+        said = {}
+        if self.suspects_own_first:
+            try:
+                with open(os.path.join(self.merger_dir,
+                                       "suspects.json")) as handle:
+                    said = json.load(handle)
+            except (OSError, ValueError):
+                said = {}
+        place, numbers = {}, {}
+        for e in said.get("suspects") or ():
+            pr = w.prs.get(e.get("pr"))
+            if pr is not None and pr["state"] == "OPEN" \
+                    and pr["head"] == e.get("head"):
+                place.setdefault(e["head"], len(place))
+                numbers[e["head"]] = e["pr"]
+        for sha in list(self.covers):
+            if sha in self.state["results"]:
+                del self.covers[sha]
+            elif sha not in place and not any(
+                    r["sha"] == sha for r in self.running):
+                self.state["results"][sha] = self.covers.pop(sha)
+                self.queue = [r for r in self.queue if r["sha"] != sha]
+        for sha in place:
+            r = self.state["results"].get(sha)
+            if r is not None and r.get("covered") and not self.busy(sha):
+                self.covers[sha] = self.state["results"].pop(sha)
+                self.queue.append({"sha": sha, "tree": r["tree"],
+                                   "pr": numbers[sha], "top": False})
+        return place
 
     def heads(self, batches):
         w = self.world
+        self.suspect_place = self.own_suspects()
         for pr in w.prs.values():
             if pr["state"] != "OPEN":
                 continue
@@ -1155,7 +1220,8 @@ class SimCheck:
                           self.head_context)
                 continue
             held = False
-            for batch in batches:
+            # designs/0073: a suspect runs on its own.
+            for batch in batches if sha not in self.suspect_place else ():
                 trees = [e["tree"] for e in batch]
                 if tree not in trees:
                     continue
