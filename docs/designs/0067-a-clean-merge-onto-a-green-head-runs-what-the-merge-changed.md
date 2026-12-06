@@ -127,8 +127,8 @@ to `merge_only.steps`.
 
 ## Amendment, 2026-12-05: a clean merge of a green stack base
 
-* Status: proposed (AgentForgeEngineer, for #646). Alex approved it at
-  1ebab22, before review narrowed the second-parent rule in e6bacb6.
+* Status: approved (Alex Bligh, 2026-12-06, #646: "Approved", of the
+  merged text, ed05b2a). AgentForgeEngineer, for #646.
 
 "Not done" left out upper stack layers that merge the layer below,
 expecting the Merger's restack to handle most of them. It doesn't
