@@ -548,6 +548,30 @@ is busy, another of the Merger's tops goes first, a head takes the
 free slot, the free full slots are kept for the trains' tops, or the
 Merger's own head waits for its run).
 
+**With `merge.test_ahead.suspects_own_first`, a red train's suspects'
+own heads run early** (designs/0073). Each tick it reads the Merger's
+`suspects.json` from its state directory (`--merger-dir`, or the
+project's): the suspects of the red train being searched, in the
+search's order, each at the head the search holds. A file it can't
+read, or one not written within MERGER_FRESH, gives no suspects. A
+suspect's head that is open, not running, not waiting, and only
+`covered` by a batch (a cover is no run of its own, and the Merger's
+`head_red` doesn't read it) has its cover moved aside, into the state's
+`covers`, and is queued as a new head would be, posting no pending: its
+green cover stands on GitHub until its own verdict replaces it, red or
+green. One with no verdict is queued as any head is. Each waiting
+suspect's head is marked `suspect` and logged once, `SUSPECT-OWN #<pr>
+<sha>: a red train's suspect, queued for its own run`. Among approved
+heads (`checks.approved_first`), a marked head goes right after the
+Merger's own pull request's head and before the heads of the Merger's
+other predictions, several in the search's order. It takes an ordinary
+head's slot: it stops nothing, preempts nothing and takes no slot
+`train_slots` keeps, and it runs on the tier any head runs on (quick,
+with `checks.quick`). It is not held for, or covered by, a batch's
+top. A head that stops being a suspect before its run starts gets its
+cover back and leaves the queue. A red verdict is what the Merger's
+`hand_back_red_suspect` acts on (agent-forge #596).
+
 An entry is checked out from the object store its worktree shares with
 the Merger's checkout, so nothing is fetched and nothing is pushed; the
 Merger and this tool must therefore use the same checkout (`repo` in
@@ -1391,6 +1415,10 @@ LATER_FIRST = 0
 # merge.test_ahead.stop_spent (designs/0014, amendment of 2026-11-10): a
 # running prediction whose tree the Merger no longer predicts is stopped.
 STOP_SPENT = False
+# merge.test_ahead.suspects_own_first (designs/0073): a red train's
+# suspects' own heads, from the Merger's suspects.json, are queued and
+# go first among approved heads after the Merger's own.
+SUSPECTS_OWN_FIRST = False
 # How long one run stopped for the Merger's batch top holds off another
 # (stop_spent, amendment of 2026-11-11): the stopped run's slot frees in
 # seconds, and the tick its worker chains starts the top in it.
@@ -1641,6 +1669,7 @@ def configure(project, instance=None):
     global MERGER_CPU_WEIGHT, MAIN_CPU_WEIGHT, DOCKER_SLICES, CPU_QUOTA
     global STEP_CACHES, ENV_FILES
     global FLAKE_ISSUE
+    global SUSPECTS_OWN_FIRST
     global TEST_AHEAD, SPARE_ONLY, STOP_SPENT, LATER_FIRST, TRAIN_SLOTS, RETRY_RED, STOP_ON_RED, MATCH_MAX_AGE, DEPENDS, DEPENDS_WAIT, TRACER, ALWAYS
     global FAST_LANE_S, MERGE_DEFAULT, CACHE_LIMIT, WARM_PATHS, WARM_EVERY
     global CACHE_PRUNE_EVERY
@@ -1884,6 +1913,7 @@ def configure(project, instance=None):
     TEST_AHEAD = ahead is not None
     SPARE_ONLY = bool((ahead or {}).get("spare_slots_only"))
     STOP_SPENT = (ahead or {}).get("stop_spent") is True
+    SUSPECTS_OWN_FIRST = (ahead or {}).get("suspects_own_first") is True
     LATER_FIRST = (ahead or {}).get("later_first", 0)
     TRAIN_SLOTS = (ahead or {}).get("train_slots", 0)
     # designs/0057 §6: an instance that checks trains runs a top's red
@@ -3351,8 +3381,12 @@ def note_heads(state, heads, when, state_dir, out=print, post=None,
     # A head waits unseen otherwise: pending is posted only when its
     # steps start, and a busy host can keep it waiting half an hour.
     if post is not None:
+        # designs/0073: a suspect whose cover was moved aside shows its
+        # green cover until its own verdict.
+        aside = state.get("covers") or {}
         for sha in new:
-            post(sha, "pending", queued_description(state, sha, when))
+            if sha not in aside:
+                post(sha, "pending", queued_description(state, sha, when))
 
 
 def own_wait_start(entry, since):
@@ -3701,6 +3735,97 @@ def merger_suspect_heads(merger_dir):
         return frozenset()
     return frozenset(v["head"] for v in saved.values()
                      if isinstance(v, dict) and isinstance(v.get("head"), str))
+
+
+def merger_suspects(merger_dir, when):
+    """designs/0073: [(pr, head)] of the red train's suspects the Merger
+    is searching, in the search's order, each at the head the search
+    holds, from its suspects.json; [] without a directory or a readable
+    file, or when the file was last written more than MERGER_FRESH
+    before `when`. The file's own `at` is when the search began, so its
+    age is the file's: the Merger writes it each tick of the search."""
+    if not merger_dir:
+        return []
+    path = os.path.join(merger_dir, "suspects.json")
+    try:
+        written = datetime.datetime.fromtimestamp(
+            os.stat(path).st_mtime, datetime.timezone.utc)
+        with open(path) as handle:
+            saved = json.load(handle)
+    except (OSError, ValueError):
+        return []
+    if when - written > MERGER_FRESH or not isinstance(saved, dict) \
+            or not isinstance(saved.get("suspects"), list):
+        return []
+    return [(e["pr"], e["head"]) for e in saved["suspects"]
+            if isinstance(e, dict) and isinstance(e.get("pr"), int)
+            and not isinstance(e.get("pr"), bool)
+            and isinstance(e.get("head"), str) and len(e["head"]) == 40]
+
+
+def suspects_own(state, heads, suspects, busy=(), when=None):
+    """designs/0073, before note_heads: each head in `suspects`
+    (merger_suspects) that is open in `heads` (open_heads), not running
+    (`busy`), not waiting, and only `covered` by a batch has its cover
+    moved aside into the state's `covers`, so note_heads queues it as
+    unrun. A head with no verdict needs nothing here: note_heads queues
+    it as any head. A moved cover is put back, and the head leaves the
+    queue, once the head is no longer a suspect and its run hasn't
+    started; it is dropped once the head has a verdict of its own. The
+    heads whose cover was moved aside this tick."""
+    wanted = set(suspects)
+    covers = state.get("covers") or {}
+    for sha in list(covers):
+        entry = state["waiting"].get(sha) or {}
+        if sha in state["results"]:
+            # Its own verdict has landed, and replaced the cover.
+            del covers[sha]
+        elif (entry.get("pr"), sha) not in wanted and sha not in busy \
+                and not just_started(entry, when):
+            state["results"][sha] = covers.pop(sha)
+            state["waiting"].pop(sha, None)
+    current = {(pr, sha) for pr, sha, repo, draft, *_ in heads
+               if repo == REPO_SLUG and not draft}
+    moved = []
+    for pr, sha in suspects:
+        r = state["results"].get(sha)
+        if (pr, sha) not in current or sha in busy \
+                or sha in state["waiting"] or not isinstance(r, dict) \
+                or not r.get("covered"):
+            continue
+        covers[sha] = state["results"].pop(sha)
+        moved.append(sha)
+    if covers:
+        state["covers"] = covers
+    else:
+        state.pop("covers", None)
+    return moved
+
+
+def mark_suspects(state, suspects, state_dir, when, busy=(), out=print):
+    """designs/0073, after note_heads: each waiting head of a suspect in
+    `suspects` (merger_suspects) is marked `suspect`, its place in the
+    search, for next_head; any other loses the mark. A head newly marked
+    is logged SUSPECT-OWN, once."""
+    place = {(pr, sha): at for at, (pr, sha) in enumerate(suspects)}
+    for sha, entry in sorted(state["waiting"].items()):
+        at = None if entry.get("main") else place.get((entry.get("pr"), sha))
+        if at is None:
+            entry.pop("suspect", None)
+            continue
+        if "suspect" not in entry and sha not in busy:
+            log(state_dir, "SUSPECT-OWN #%d %s: a red train's suspect, "
+                "queued for its own run" % (entry["pr"], sha[:10]), when, out)
+        entry["suspect"] = at
+
+
+def suspect_rank(entry):
+    """designs/0073: where a waiting head goes among approved heads for
+    being a red train's suspect: a marked one first, in the search's
+    order."""
+    at = entry.get("suspect")
+    return (0, at) if isinstance(at, int) and not isinstance(at, bool) \
+        else (1, 0)
 
 
 def mark_rerun(state, sha, record):
@@ -4070,12 +4195,14 @@ def next_head(state, busy=(), first_pr=None, when=None, cheap=(),
     head could be: the lane is for it (`lane_head`).
 
     Among approved heads (checks.approved_first), after the Merger's
-    own, those of pull requests in `queued` (the Merger's predictions)
-    go first, and those in `blocked` (held by the Merger until another
-    merges: next.json's `blocked`) last; they still run when nothing
-    better waits (agent-forge #256). Between them, a head that has
-    itself waited checks.max_wait_minutes goes before the rest, the
-    longest own wait first (designs/0063).
+    own, a red train's suspects' own heads marked `suspect` go first,
+    in the search's order (merge.test_ahead.suspects_own_first,
+    designs/0073), then those of pull requests in `queued` (the
+    Merger's predictions), and those in `blocked` (held by the Merger
+    until another merges: next.json's `blocked`) last; they still run
+    when nothing better waits (agent-forge #256). Between them, a head
+    that has itself waited checks.max_wait_minutes goes before the
+    rest, the longest own wait first (designs/0063).
 
     With checks.order "merge" (designs/0052), among the other heads,
     overdue ones and the rest alike, those of pull requests in
@@ -4139,6 +4266,7 @@ def next_head(state, busy=(), first_pr=None, when=None, cheap=(),
             # held ones stay last, overdue or not.
             late = own_overdue(waiting[s], when)
             return (waiting[s]["pr"] != first_pr,
+                    suspect_rank(waiting[s]),
                     waiting[s]["pr"] not in queued,
                     depth(waiting[s]),
                     waiting[s]["pr"] in blocked,
@@ -4884,6 +5012,7 @@ def become_helper(name):
     global WARM_PATHS, FAST_LANE_S, STEP_ALERT, MAIN_RED_ISSUE, RERUN_LABEL
     global FLAKE_ISSUE, REUSE_AGE, FRESH_WAIT, MERGER_CPU_WEIGHT
     global MAIN_CPU_WEIGHT, DOCKER_SLICES, RETRY_RED, STOP_SPENT, QUICK_SLOTS
+    global SUSPECTS_OWN_FIRST
     block = (HELPERS.get("hosts") or {}).get(name) or {}
     HELPER, HOST = name, name
     SLOTS = block.get("slots", SLOTS)
@@ -4892,7 +5021,7 @@ def become_helper(name):
         CACHE_LIMIT = size_bytes(block["cache_limit"])
     MEMORY_MAX = block.get("memory_max", MEMORY_MAX)
     TEST_AHEAD = MERGER_FIRST = DEPENDS = MAIN_EVERY = MAIN_NEWEST = False
-    RETRY_RED = STOP_SPENT = False
+    RETRY_RED = STOP_SPENT = SUSPECTS_OWN_FIRST = False
     WARM_PATHS = FAST_LANE_S = STEP_ALERT = MAIN_RED_ISSUE = None
     RERUN_LABEL = FLAKE_ISSUE = REUSE_AGE = FRESH_WAIT = None
     MERGER_CPU_WEIGHT = MAIN_CPU_WEIGHT = DOCKER_SLICES = None
@@ -7575,9 +7704,11 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
     is one more slot, which starts the oldest cheap head. With
     `suspects_dir`, the Merger's state directory, a labels.rerun run of
     a red suspect's head runs on the full tier (designs/0044, second
-    amendment). With `claims` (checks.helpers, designs/0066), each run
-    of a head renews its claim (`renew_claim`), and a head another
-    host's claim holds is left alone, as if running. With `results`
+    amendment), and with SUSPECTS_OWN_FIRST a red train's suspects'
+    own heads run early (designs/0073). With `claims` (checks.helpers,
+    designs/0066), each run of a head renews its claim (`renew_claim`),
+    and a head another host's claim holds is left alone, as if running.
+    With `results`
     (a Refs, checks.publish_results, designs/0071), red runs' result
     files are published and closed pull requests' refs pruned."""
     when = when or now_utc()
@@ -7678,6 +7809,8 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
     heads, held = reviewed(heads, state_dir, approvals, by, busy, when,
                            token, run, out, checkout, post is not None,
                            armed=released_by)
+    suspects = merger_suspects(suspects_dir, when) \
+        if SUSPECTS_OWN_FIRST else []
     todo = []
     with state_lock(state_dir):
         state = load(state_dir)
@@ -7705,7 +7838,11 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
         # One left out after it was queued here has a pending status
         # that would otherwise never end.
         unrun = [(pr, sha) for pr, sha in dropped if sha in state["waiting"]]
+        # designs/0073: a red train's suspects' own heads, queued early.
+        # With none (or the switch off) a moved cover still goes back.
+        suspects_own(state, heads, suspects, busy, when)
         note_heads(state, heads, when, state_dir, out, post, depths)
+        mark_suspects(state, suspects, state_dir, when, busy, out)
         restarted = take_restarts(state, boot, when, state_dir, out)
         carried = carry is not None and carry_main(
             state, head_of_main[0], carry[0], carry[1], when, state_dir,
@@ -7738,6 +7875,8 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
         finish_reruns(todo, token, run, post, out)
     if post is not None:
         for sha, what, text in restarted:
+            if what == "pending" and sha in (state.get("covers") or {}):
+                continue
             try:
                 post(sha, what, text)
             except Exception as err:
@@ -8131,8 +8270,10 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
                            if s not in taken and just_started(w, when))
         if first_pass and post is not None:
             for sha, text in say_held:
-                # Not over another host's claim (designs/0066).
-                if sha not in elsewhere:
+                # Not over another host's claim (designs/0066), nor
+                # over a suspect's moved-aside cover (designs/0073).
+                if sha not in elsewhere \
+                        and sha not in (state.get("covers") or {}):
                     post(sha, "pending", text)
         if first_pass:
             for sha in sorted(held, key=lambda s: order(state["waiting"], s)):
@@ -10058,7 +10199,8 @@ def batch_heads(state, batch, checkout, busy=(), when=None, run=sh):
     `batch` (designs/0032) while its top is still to be checked: the
     top's run stands for them, and once it is green they are covered
     without one. Not once the top has a verdict, or has been given up
-    on: then each is checked as usual."""
+    on: then each is checked as usual. Nor a red train's suspect marked
+    `suspect`, which runs on its own (designs/0073)."""
     if not batch or not checkout:
         return {}
     top = batch[-1]
@@ -10072,6 +10214,7 @@ def batch_heads(state, batch, checkout, busy=(), when=None, run=sh):
             % (batch_span(batch), top["sha"][:10])
             for sha, entry in state["waiting"].items()
             if not entry.get("main") and sha not in busy
+            and "suspect" not in entry
             and tree_of(checkout, sha, run) in trees}
 
 
@@ -10133,7 +10276,8 @@ def settled_heads(state, checkout, busy=(), when=None, run=sh,
     to the top's green, the same way, with `covered` naming the batch;
     otherwise `covered` is None. A member with no estimate is covered
     too when the top's steps were chosen against a base the member's
-    head contains (`based_below`)."""
+    head contains (`based_below`). A red train's suspect marked
+    `suspect` is never covered (designs/0073)."""
     if not TEST_AHEAD or not checkout:
         return []
     tip = main_head(checkout, run)
@@ -10176,7 +10320,9 @@ def settled_heads(state, checkout, busy=(), when=None, run=sh,
                 covers({"ran": steps, "base": tip}, older, tiered=quick),
                 need), quick=quick)
         covered = None
-        if same is None and tree in members:
+        # designs/0073: a red train's suspect runs on its own; a cover
+        # is no run of its own.
+        if same is None and tree in members and "suspect" not in entry:
             top = batch[-1]["tree"]
             same = tested(state, top, when, ok=True,
                           accept=scoped_too(every, need))
@@ -11125,7 +11271,13 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
                 stale_only = traced
         phases.mark("match")
         pending = None
-        if post is not None and claim is None:
+        aside = False
+        if post is not None and not (ahead or main or warm):
+            # designs/0073: a suspect whose cover was moved aside shows
+            # its green cover until its own verdict.
+            with state_lock(state_dir):
+                aside = sha in (load(state_dir).get("covers") or {})
+        if post is not None and claim is None and not aside:
             # With a claim (designs/0066), the claim is the pending.
             # Posted while the steps run: nothing waits on it but the
             # verdict's post, which must not be overwritten by it.
@@ -11675,9 +11827,12 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
                 state["waiting"].pop(sha, None)
             save(state_dir, state)
         stopped = clock()
-        if kept and not lost and post is not None:
+        if kept and not lost and post is not None \
+                and sha not in (state.get("covers") or {}):
             # Its status said "running since"; it is queued again, and
-            # says so, or it reads as a run that never ends.
+            # says so, or it reads as a run that never ends. Not over a
+            # suspect's moved-aside cover, which said no such thing
+            # (designs/0073).
             try:
                 post(sha, "pending", "queued again at %s: stopped for "
                      "the Merger's batch top; it keeps its place"
@@ -11938,7 +12093,7 @@ def main(argv=None, run=sh, spawn=spawn_worker, out=print, environ=None,
         merger_dir = args.merger_dir or locks.state_dir(project.name,
                                                         "merger", environ)
     suspects_dir = None
-    if QUICK_CONTEXT is not None and RERUN_LABEL:
+    if QUICK_CONTEXT is not None and RERUN_LABEL or SUSPECTS_OWN_FIRST:
         suspects_dir = args.merger_dir or locks.state_dir(
             project.name, "merger", environ)
     thaw_untimed(project.section("quiet"), environ, now_utc(), run, out)

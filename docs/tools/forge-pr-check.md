@@ -169,9 +169,10 @@ start oldest first. The full order, as each setting adds to it:
 2. urgent heads: `labels.urgent`, or a fix of a red nightly or of the
    red default branch (`main_red_issue`);
 3. with `approved_first`, heads of pull requests a reviewer agent has
-   approved: the Merger's own first, then those in its `ahead.json`,
-   then the rest, and last those its `next.json` lists as `blocked`
-   (held until another pull request merges);
+   approved: the Merger's own first, then, with `suspects_own_first`,
+   a red train's suspects' own heads in the search's order, then those
+   in its `ahead.json`, then the rest, and last those its `next.json`
+   lists as `blocked` (held until another pull request merges);
 4. with `max_wait_minutes`, heads that have waited that long;
 5. with `first_authors`, those agents' heads;
 6. with `merger_first` (or `test_ahead`), a head of the pull request in
@@ -336,6 +337,21 @@ first): `STARTED-SPARE`. While it runs it counts as a head's run
 against `train_slots`, and nothing is stopped for it. When it wants a
 run and gets no slot, the tick says why, once: `SPARE-WAITS #<pr>
 <sha>: ... runs only in a free full slot, and <why>`.
+
+With `suspects_own_first`
+([designs/0073](../designs/0073-a-red-trains-suspects-own-heads-run-early.md)),
+each red train's suspect's own head runs early, at the head the
+search holds, from the Merger's `suspects.json` (one not written within
+ten minutes gives none). A head only `covered` by a batch has its
+cover moved aside into the state's `covers` and is queued for a run of
+its own, posting no pending: its green cover stands until its own
+verdict replaces it. If it stops being a suspect before its run
+starts, the cover goes back and it leaves the queue. Each is logged
+once: `SUSPECT-OWN #<pr> <sha>: a red train's suspect, queued for its
+own run`. It is never held for or covered by a batch's top, takes an
+ordinary head's slot, never one `train_slots` keeps, and runs on the
+tier any head runs on. A red verdict is what the Merger's
+`hand_back_red_suspect` acts on.
 
 ### Reports and labels
 

@@ -373,6 +373,8 @@ def replay(trace, base_config=None, changes=None, merger=None, idle=10,
                      max_wait=checks.get("max_wait_minutes"),
                      stop_spent=bool(ahead.get("stop_spent")),
                      train_slots=ahead.get("train_slots") or 0,
+                     suspects_own_first=ahead.get(
+                         "suspects_own_first") is True,
                      quick_minutes=quick_minutes(checks, minutes),
                      background=trace.get("background") or ())
         sim.world.with_files({int(k): p["files"]
