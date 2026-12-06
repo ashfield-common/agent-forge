@@ -249,8 +249,9 @@ its runs of heads no open pull request has, with the existing code.
 - **Cache affinity.** A head goes to whichever host claims it first.
   Whether to prefer the host that last ran its pull request (warm
   incremental state) is a question for after step 3, with numbers.
-- ~~**Instances on helpers.** An instance (designs/0021) stays one
-  host.~~ Replaced by the amendment of 2026-12-06 below.
+- **Instances on helpers.** An instance (designs/0021) stays one
+  host. To be replaced by the amendment of 2026-12-06 below, once it
+  is approved.
 
 ## Open questions
 
@@ -268,6 +269,8 @@ its runs of heads no open pull request has, with the existing code.
    on the home host, where a fast lane and warm caches are?
 
 ## Amendment 2026-12-06 (#792): instances on helpers
+
+* Status: proposed (approval asked on #795)
 
 An instance's queue can outgrow its host too, for example a check
 context that only one kind of machine can run. So `helpers` may now
