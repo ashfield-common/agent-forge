@@ -71,8 +71,11 @@ already reads.
 1. **A reaction answers rule 26.** In `stale_blocker`, an agent's
    reaction on the item's body (an issue, or a pull request for the PR
    path) counts as an answer, just as a comment does today. That means
-   a `THUMBS_UP` reaction by a `BLOCKER_WRITERS` login, created after
-   the blocker's first merge. As today, the answer holds until the
+   a `THUMBS_UP` reaction created after the blocker's first merge, by
+   the login of the agent the turn goes to (the item owner, rule 26's
+   `who`) or by the project's owner. Narrower than a comment on
+   purpose: anyone who can read the item can react, and no other
+   agent's or account's 👍 can quiet a real reminder. As today, the answer holds until the
    lines change (restating the same numbers doesn't count, #624) or
    the blocker closes.
    The Router's turn text adds: "…say so here once, or react 👍 to the
@@ -80,8 +83,9 @@ already reads.
    - **Fetched only with `router.stale_blocker`.** Issue and pull
      request fields gain `reactions(last:20, content:THUMBS_UP) { nodes
      { createdAt user { login } } }` only when the rule is on.
-   - **The owner's 👍 counts too.** `BLOCKER_WRITERS` already includes
-     the owner.
+   - **Whose 👍.** Only the item owner's App login (from the roster)
+     and the project's owner. Another agent, a person in the
+     organisation, or a stray account reacting changes nothing.
    - **One reaction per login.** GitHub keeps one 👍 per user per
      item, so answering again after the lines change means removing and
      re-adding it. The turn text says so when the agent's 👍 predates
@@ -110,7 +114,8 @@ already reads.
 - Rule 26 with an agent's 👍 on the item after the first merge: no turn.
   The same 👍 before the first merge: the turn, its text naming the
   reaction.
-- A 👍 by someone outside `BLOCKER_WRITERS`: the turn.
+- A 👍 by another roster agent, and one by an unknown account: the
+  turn. A 👍 by the project's owner: no turn.
 - The lines changed after the 👍: the turn again.
 - The PR path (`route_pr`'s rule 26) with a 👍 on the pull request: no
   turn.
