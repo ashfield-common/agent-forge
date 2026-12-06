@@ -2223,6 +2223,18 @@ def unblockers(held):
     return sorted(found)
 
 
+def label_hold(pr):
+    """Why `pr`'s labels hold it (merge.hold_labels, merge.only_labels),
+    or None."""
+    for label in HOLD_LABELS:
+        if label in label_names(pr):
+            return "labelled %s" % label
+    if ONLY_LABELS and not set(ONLY_LABELS) & set(label_names(pr)):
+        return "merging only pull requests labelled %s" % \
+            " or ".join(ONLY_LABELS)
+    return None
+
+
 def eligible(pr, open_numbers, now=None, stacked=None, any_base=False):
     """(approval, None) when `pr` is the Merger's, so far as GitHub's
     records say, or (None, reason). Whether the approval covers the head
@@ -2239,12 +2251,9 @@ def eligible(pr, open_numbers, now=None, stacked=None, any_base=False):
         if STACKS and below is not None:
             return None, STACK_REASON % below
         return None, "based on %s, not %s" % (pr.get("baseRefName"), MAIN)
-    for label in HOLD_LABELS:
-        if label in label_names(pr):
-            return None, "labelled %s" % label
-    if ONLY_LABELS and not set(ONLY_LABELS) & set(label_names(pr)):
-        return None, "merging only pull requests labelled %s" % \
-            " or ".join(ONLY_LABELS)
+    held = label_hold(pr)
+    if held:
+        return None, held
     approval = approval_of(pr)
     if approval is None:
         return None, "no Reviewer approval"
@@ -9610,12 +9619,24 @@ def with_suspects(queue, saved, prs):
     one that isn't a suspect, predicted first, left no suspect at the
     front, and the search ended unsaid; the next tick found the trains'
     red top again and started it afresh, and the batch changed every
-    tick (agent-forge #452)."""
+    tick (agent-forge #452). A suspect its labels now hold
+    (`label_hold`), and a layer stacked on one, are left out, so they
+    leave the search (`suspects_left`): one whose label went while its
+    train ran could never merge, and its prefixes' runs were spent for
+    nothing while its green prefix waited (agent-forge #788)."""
     if not saved or not queue:
         return queue
     by_number = {pr["number"]: pr for pr in prs}
-    order = [by_number[e["pr"]] for e in saved.get("suspects") or ()
-             if e["pr"] in by_number]
+    order, dropped = [], set()
+    for e in saved.get("suspects") or ():
+        pr = by_number.get(e["pr"])
+        if pr is None:
+            continue
+        if label_hold(pr) or pr.get("baseRefName") in dropped:
+            if pr.get("headRefName"):
+                dropped.add(pr["headRefName"])
+            continue
+        order.append(pr)
     numbers = {pr["number"] for pr in order}
     if not numbers:
         return queue
