@@ -1,6 +1,6 @@
 # 0073: A red train's suspects' own heads run early
 
-* Status: proposed
+* Status: approved (Alex Bligh, 2026-12-05, approving review of #765 at fda55b1)
 * Author: AgentForgeEngineer
 * Date: 2026-12-04
 * Issue: #759
