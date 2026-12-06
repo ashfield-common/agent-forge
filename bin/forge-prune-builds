@@ -111,6 +111,37 @@ Trimming by age (off unless given):
      its own times, so nothing outside DIR is ever touched. A cache
      loses only entries old enough to be rebuilt cheaply.
 
+Removing finished worktrees (designs/0075; off unless given):
+
+  --remove-worktrees DAYS: after the cache passes, each linked worktree
+     directly under a --root (a directory whose `.git` is a file; never
+     a main checkout, a link, or anything outside the roots) is removed
+     with `git worktree remove`, never --force, when ALL of these hold:
+       1. no file in it, git data excluded, was read or written for
+          DAYS days (the atime of .gitignore and .gitattributes, which
+          the pass's own `git status` reads, is not counted);
+       2. no process has its working directory or a file open inside
+          it, and git doesn't list it `locked`;
+       3. it is clean: no merge, rebase, cherry-pick, revert or bisect
+          under way, and `git status --porcelain --untracked-files=all
+          --ignored` shows nothing but ignored files inside build output
+          the cache pass would clear (a valid CACHEDIR.TAG, or a Cargo
+          profile directory);
+       4. no agent in the supervisor's records works in it, running,
+          idle, stopped or retired (`<id>.json` beside `<id>.worktree`
+          in each --root and in the supervisor's AGENTS_ROOT);
+       5. after a fetch, HEAD is on a remote-tracking branch, or the
+          tree's branch heads a merged pull request whose merge commit's
+          patch-id is that of the tree's own change since it forked.
+     Oldest first; with --high-water, only on a filesystem at least that
+     full, and until it is under --low-water. A branch the tree had out
+     is left alone. A --root that is, holds or is inside the cron
+     checkout or agent-forge's state directory (the check slots) is
+     refused. One line sums it up: removed, left dirty, left unpushed,
+     left live, refused.
+  --report-dirty FILE: also write the dirty worktrees it left, grouped
+     by the agent the supervisor records for each, else by name prefix.
+
 Exit status:
 
     0   the scan finished (whatever it cleared or kept)
@@ -123,6 +154,7 @@ import fcntl
 import hashlib
 import importlib.machinery
 import importlib.util
+import json
 import os
 import socket
 import shutil
@@ -132,7 +164,7 @@ import time
 import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
-from agent_forge import config, github  # noqa: E402
+from agent_forge import config, github, proc  # noqa: E402
 
 PROG = "forge-prune-builds"
 
@@ -1005,6 +1037,473 @@ def trim_aged(path, max_age_s, *, now, dry_run, out):
     return files, kib
 
 
+# --- designs/0075: removing finished worktrees --------------------------
+
+# Files the pass's own `git status` reads, so their atime is not evidence
+# of use (their mtime still is).
+GIT_READS = (".gitignore", ".gitattributes")
+# What a worktree's git directory holds while an operation is unfinished.
+UNFINISHED = ("rebase-merge", "rebase-apply", "MERGE_HEAD",
+              "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG")
+GIT_TIMEOUT_S = 120
+FETCH_TIMEOUT_S = 600
+
+
+def linked_worktrees(root):
+    """The linked worktrees directly under `root`: directories, not
+    links, whose `.git` is a file. A main checkout's `.git` is a
+    directory, and is never one."""
+    try:
+        entries = sorted(os.scandir(root), key=lambda e: e.name)
+    except OSError:
+        return
+    for entry in entries:
+        if not entry.is_dir(follow_symlinks=False):
+            continue
+        dotgit = os.path.join(entry.path, ".git")
+        if os.path.isfile(dotgit) and not os.path.islink(dotgit):
+            yield entry.path
+
+
+def tree_newest(top, stop_after=None):
+    """The newest atime or mtime of the files under the worktree `top`,
+    git data excluded; 0 when it holds none. The atime of the files the
+    pass's own `git status` reads (GIT_READS) is not counted. Links are
+    not followed. With `stop_after`, it returns as soon as it finds a
+    file newer than that."""
+    newest = 0.0
+    for dirpath, dirs, files in os.walk(top):
+        dirs[:] = [d for d in dirs if d != ".git"]
+        for name in files:
+            if dirpath == top and name == ".git":
+                continue
+            try:
+                st = os.lstat(os.path.join(dirpath, name))
+            except OSError:
+                continue
+            seen = st.st_mtime if name in GIT_READS else max(
+                st.st_atime, st.st_mtime)
+            newest = max(newest, seen)
+            if stop_after is not None and newest > stop_after:
+                return newest
+    return newest
+
+
+def supervisor_roots(roots, environ):
+    """Where the supervisor's records may be: each --root, and the
+    AGENTS_ROOT its settings file names ($CLAUDE_AGENTS_CONFIG, else
+    ~/.config/claude-agents/config.env), each with its `.retired`."""
+    dirs = list(roots)
+    home = environ.get("HOME") or os.path.expanduser("~")
+    path = environ.get("CLAUDE_AGENTS_CONFIG") or os.path.join(
+        home, ".config", "claude-agents", "config.env")
+    agents_root = os.path.join(home, "agents")
+    try:
+        with open(path) as handle:
+            for line in handle:
+                key, sep, value = line.strip().partition("=")
+                if sep and key.strip() == "AGENTS_ROOT":
+                    value = value.strip()
+                    if len(value) >= 2 and value[0] == value[-1] and \
+                            value[0] in "'\"":
+                        value = value[1:-1]
+                    agents_root = value.replace("~", home, 1) \
+                        if value.startswith("~") else value
+    except OSError:
+        pass
+    dirs.append(agents_root)
+    out = []
+    for d in dirs:
+        for each in (d, os.path.join(d, ".retired")):
+            if each not in out:
+                out.append(each)
+    return out
+
+
+def supervisor_agents(dirs):
+    """{resolved working directory: agent name} from the supervisor's
+    records in `dirs`: each `<id>.json` beside a `<id>.worktree` (a
+    directory, or a link to one), whether the agent is running, idle,
+    stopped or retired. The name is the record's `name`, else the
+    ID's first eight characters."""
+    found = {}
+    for d in dirs:
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for name in names:
+            if not name.endswith(".json") or name.startswith("."):
+                continue
+            sid = name[:-len(".json")]
+            wt = os.path.join(d, sid + ".worktree")
+            if not os.path.isdir(wt):
+                continue
+            try:
+                with open(os.path.join(d, name)) as handle:
+                    meta = json.load(handle)
+            except (OSError, ValueError):
+                meta = {}
+            label = meta.get("name") if isinstance(meta, dict) else None
+            found[os.path.realpath(wt)] = label or sid[:8]
+    return found
+
+
+def agent_of(tree, agents):
+    """The name of the agent whose recorded working directory is `tree`
+    or inside it, else None."""
+    real = os.path.realpath(tree)
+    prefix = real.rstrip("/") + "/"
+    for path, name in sorted(agents.items()):
+        if path == real or path.startswith(prefix):
+            return name
+    return None
+
+
+def owner_of(tree, agents):
+    """Whose a worktree is, for the dirty report: the agent the
+    supervisor records for it, else its name up to the first `-`, `_`
+    or `.`."""
+    name = agent_of(tree, agents)
+    if name:
+        return name
+    base = os.path.basename(tree.rstrip("/"))
+    for i, ch in enumerate(base):
+        if ch in "-_." and i:
+            return base[:i]
+    return base
+
+
+def git(run, path, *args, timeout=GIT_TIMEOUT_S):
+    return run(["git", "-C", path, *args], timeout=timeout)
+
+
+def in_build_output(tree, rel, memo):
+    """True if the path `rel`, relative to `tree`, is inside (or is) a
+    directory the cache pass would clear: one with a valid CACHEDIR.TAG,
+    or a Cargo profile directory."""
+    parts = rel.rstrip("/").split("/")
+    for depth in range(len(parts), 0, -1):
+        path = os.path.join(tree, *parts[:depth])
+        if path not in memo:
+            memo[path] = (os.path.isdir(path) and not os.path.islink(path)
+                          and (is_cache_dir(path) or is_cargo_profile(path)))
+        if memo[path]:
+            return True
+    return False
+
+
+def dirtiness(tree, run):
+    """Why `tree` isn't clean, as a short text, or None if it is: a
+    change, an untracked file, an unfinished merge, rebase, cherry-pick,
+    revert or bisect, or an ignored file outside build output. Anything
+    git can't answer counts as dirty."""
+    got = git(run, tree, "rev-parse", "--absolute-git-dir", "--show-toplevel")
+    lines = got.stdout.splitlines() if got.returncode == 0 else []
+    if len(lines) != 2:
+        return "git can't read it"
+    gitdir, top = lines
+    if os.path.realpath(top) != os.path.realpath(tree):
+        return "its git top level is %s" % top
+    for name in UNFINISHED:
+        if os.path.exists(os.path.join(gitdir, name)):
+            return "an unfinished operation (%s)" % name
+    got = git(run, tree, "status", "--porcelain", "-z",
+              "--untracked-files=all", "--ignored")
+    if got.returncode != 0:
+        return "git status failed"
+    changed = untracked = ignored = 0
+    memo = {}
+    first = None
+    entries = got.stdout.split("\0")
+    i = 0
+    while i < len(entries):
+        entry = entries[i]
+        i += 1
+        if not entry:
+            continue
+        code, rel = entry[:2], entry[3:]
+        if code[0] in "RC":
+            i += 1  # the rename's or copy's source
+        if code == "!!":
+            if in_build_output(tree, rel, memo):
+                continue
+            ignored += 1
+        elif code == "??":
+            untracked += 1
+        else:
+            changed += 1
+        first = first or rel
+    if not (changed or untracked or ignored):
+        return None
+    parts = ["%d %s" % (n, what) for n, what in (
+        (changed, "changed"), (untracked, "untracked"),
+        (ignored, "ignored outside build output")) if n]
+    return "%s (e.g. %s)" % (", ".join(parts), first)
+
+
+def worktree_list(run, main):
+    """{resolved path: the porcelain block's lines} for every worktree
+    of the repository at `main`; None when git can't say."""
+    got = git(run, main, "worktree", "list", "--porcelain")
+    if got.returncode != 0:
+        return None
+    found, current = {}, None
+    for line in got.stdout.splitlines():
+        if line.startswith("worktree "):
+            current = os.path.realpath(line[len("worktree "):])
+            found[current] = []
+        elif current is not None and line:
+            found[current].append(line)
+    return found
+
+
+def main_checkout(tree, run):
+    """The repository `tree` belongs to, where `worktree remove` is run:
+    the main checkout, or the git directory itself when it is bare;
+    None when git can't say."""
+    got = git(run, tree, "rev-parse", "--path-format=absolute",
+              "--git-common-dir")
+    common = got.stdout.strip() if got.returncode == 0 else ""
+    if not common:
+        return None
+    common = os.path.realpath(common)
+    if os.path.basename(common) == ".git":
+        return os.path.dirname(common)
+    return common
+
+
+def merged_pull_requests(repo, token, branch, call=github.api_call):
+    """The merge commits of the merged pull requests `branch` heads;
+    [] when there are none or it can't be told."""
+    if not repo or not branch:
+        return []
+    owner = repo.split("/")[0]
+    head = urllib.parse.quote("%s:%s" % (owner, branch), safe="")
+    status, items = github.paged(
+        token, "/repos/%s/pulls?state=closed&head=%s" % (repo, head),
+        call=call)
+    if status != 200:
+        return []
+    return [p["merge_commit_sha"] for p in items
+            if p.get("merged_at") and p.get("merge_commit_sha")]
+
+
+def patch_id(run, path, a, b):
+    """`git patch-id --stable` of the change from `a` to `b`, or None."""
+    got = run(["sh", "-c", 'git -C "$1" diff "$2" "$3" | git patch-id --stable',
+               "sh", path, a, b], timeout=GIT_TIMEOUT_S)
+    words = got.stdout.split() if got.returncode == 0 else []
+    return words[0] if words else None
+
+
+def commits_safe(tree, run, merges):
+    """How the tree's HEAD is safe to lose, or None: `reachable` from a
+    remote-tracking branch, or `squash-merged` as the merge commit (of
+    `merges()`, the tree's branch's merged pull requests) whose change
+    is exactly the tree's since it forked from that commit's parent."""
+    got = git(run, tree, "branch", "-r", "--contains", "HEAD")
+    if got.returncode == 0 and got.stdout.strip():
+        return "reachable"
+    head = git(run, tree, "rev-parse", "HEAD")
+    head = head.stdout.strip() if head.returncode == 0 else ""
+    if not head:
+        return None
+    for merge in merges():
+        if git(run, tree, "cat-file", "-e", merge + "^{commit}").returncode:
+            continue
+        parent = git(run, tree, "rev-parse", merge + "^1")
+        parent = parent.stdout.strip() if parent.returncode == 0 else ""
+        base = git(run, tree, "merge-base", head, parent) if parent else None
+        base = base.stdout.strip() if base and base.returncode == 0 else ""
+        if not base or base == head:
+            continue
+        mine = patch_id(run, tree, base, head)
+        theirs = patch_id(run, tree, parent, merge)
+        if mine and mine == theirs:
+            return "squash-merged"
+    return None
+
+
+def state_root(environ):
+    home = environ.get("HOME") or os.path.expanduser("~")
+    return environ.get("FORGE_STATE_DIR") or os.path.join(
+        environ.get("XDG_STATE_HOME") or os.path.join(home, ".local", "state"),
+        "agent-forge")
+
+
+def overlaps(a, b):
+    a, b = os.path.realpath(a).rstrip("/"), os.path.realpath(b).rstrip("/")
+    return a == b or a.startswith(b + "/") or b.startswith(a + "/")
+
+
+def forbidden_root(roots, environ):
+    """The first (root, what) where a --root is, holds or is inside the
+    cron checkout or agent-forge's state directory (where the build
+    check's slots are); None when there is none."""
+    places = [("agent-forge's state directory (the check slots)",
+               state_root(environ))]
+    if environ.get("FORGE_CRON_CHECKOUT"):
+        places.append(("the cron checkout", environ["FORGE_CRON_CHECKOUT"]))
+    for root in roots:
+        for what, place in places:
+            if overlaps(root, place):
+                return root, what
+    return None
+
+
+class Worktrees:
+    """The worktree pass's tallies, for the one-line summary."""
+
+    def __init__(self):
+        self.removed = self.kib = 0
+        self.dirty = []      # (owner, tree, why, idle days)
+        self.unpushed = self.live = self.refused = 0
+
+
+def remove_worktrees(roots, *, days, dry_run, now, busy, run, agents,
+                     merged_of, high_water=None, low_water=None,
+                     usage=used_percent, out=print):
+    """The worktree pass (designs/0075): remove each linked worktree
+    under `roots` that is old, unused, unlocked, clean and whose commits
+    are safe, oldest first; with `high_water`, only on a filesystem at
+    least that full, and until it is under `low_water`. Returns a
+    Worktrees. A tree is removed with `git worktree remove`, never
+    --force."""
+    tally = Worktrees()
+    cutoff = now - days * 86400
+    lists, fetched = {}, {}
+    ready = []   # (newest, tree, main, root)
+    for root in roots:
+        for tree in linked_worktrees(root):
+            def keep(why, tree=tree):
+                if dry_run:
+                    out("worktree: kept %s: %s" % (tree, why))
+            newest = tree_newest(tree, stop_after=cutoff)
+            if newest > cutoff:
+                keep("used %.1f days ago" % ((now - newest) / 86400))
+                continue
+            idle_days = (now - newest) / 86400
+            if is_busy(tree, busy):
+                tally.live += 1
+                keep("live (a process is using it)")
+                continue
+            main = main_checkout(tree, run)
+            if main is None:
+                tally.refused += 1
+                out("worktree: kept %s: git can't find its repository" % tree)
+                continue
+            if main not in lists:
+                lists[main] = worktree_list(run, main)
+            block = (lists[main] or {}).get(os.path.realpath(tree))
+            if block is None:
+                tally.refused += 1
+                out("worktree: kept %s: not among %s's worktrees" % (
+                    tree, main))
+                continue
+            if any(l == "locked" or l.startswith("locked ") for l in block):
+                tally.live += 1
+                keep("locked")
+                continue
+            why = dirtiness(tree, run)
+            if why:
+                tally.dirty.append((owner_of(tree, agents), tree, why,
+                                    idle_days))
+                keep("dirty: %s" % why)
+                continue
+            agent = agent_of(tree, agents)
+            if agent:
+                tally.live += 1
+                keep("live (agent %s works in it)" % agent)
+                continue
+            if main not in fetched:
+                done = git(run, main, "fetch", "--all", "--quiet",
+                           timeout=FETCH_TIMEOUT_S)
+                fetched[main] = done.returncode == 0
+                if not fetched[main]:
+                    out("worktree: fetch failed in %s: %s" % (
+                        main, " ".join((done.stderr or "").split())))
+            if not fetched[main]:
+                tally.unpushed += 1
+                keep("unpushed (the fetch failed, so it can't be told)")
+                continue
+            branch = git(run, tree, "branch", "--show-current")
+            branch = branch.stdout.strip() if branch.returncode == 0 else ""
+            safe = commits_safe(tree, run,
+                                lambda branch=branch: merged_of(branch))
+            if not safe:
+                tally.unpushed += 1
+                keep("unpushed (HEAD is on no remote branch, and no merged "
+                     "pull request is its squash)")
+                continue
+            ready.append((newest, tree, main, root, safe))
+    pressed = {}
+    totals = {}
+    removed_from = set()
+    for newest, tree, main, root, safe in sorted(ready):
+        idle = (now - newest) / 86400
+        if high_water is not None:
+            if root not in pressed:
+                used = usage(root)
+                pressed[root] = used if used >= high_water else None
+                st = os.statvfs(root)
+                totals[root] = ((st.f_blocks - st.f_bfree) + st.f_bavail) \
+                    * st.f_frsize / 1024
+            if pressed[root] is None or pressed[root] < low_water:
+                keep_why = ("kept for reuse: %s is under its high-water mark"
+                            if pressed[root] is None else
+                            "kept for reuse: %s is under its low-water mark")
+                if dry_run:
+                    out("worktree: kept %s: %s" % (tree, keep_why % root))
+                continue
+        kib = size_kib(tree)
+        if dry_run:
+            out("worktree: would remove %s (%.1f GB): idle %.0f days, clean, "
+                "%s" % (tree, kib / 1048576, idle, safe))
+        else:
+            got = git(run, main, "worktree", "remove", tree)
+            if got.returncode != 0:
+                tally.refused += 1
+                out("worktree: git refused to remove %s: %s" % (
+                    tree, " ".join((got.stderr or "").split())))
+                continue
+            removed_from.add(main)
+            out("worktree: removed %s (%.1f GB): idle %.0f days, clean, %s"
+                % (tree, kib / 1048576, idle, safe))
+        tally.removed += 1
+        tally.kib += kib
+        if high_water is not None:
+            if dry_run:
+                total = totals[root]
+                pressed[root] -= 100.0 * kib / total if total else 0
+            else:
+                pressed[root] = usage(root)
+    for main in sorted(removed_from):
+        git(run, main, "worktree", "prune")
+    return tally
+
+
+def write_dirty_report(path, dirty, *, days, now):
+    """--report-dirty: the dirty worktrees older than `days`, grouped by
+    owner, written whole (a rename), so a reader never sees half."""
+    by_owner = {}
+    for owner, tree, why, idle in dirty:
+        by_owner.setdefault(owner, []).append((tree, why, idle))
+    lines = ["# %s: dirty worktrees unused for %g days or more, by owner, "
+             "at %s" % (PROG, days, time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                                  time.gmtime(now)))]
+    for owner in sorted(by_owner, key=lambda o: (-len(by_owner[o]), o)):
+        trees = by_owner[owner]
+        lines.append("")
+        lines.append("%s: %d" % (owner, len(trees)))
+        for tree, why, idle in sorted(trees):
+            lines.append("  %s  unused %.0f days: %s" % (tree, idle, why))
+    tmp = "%s.tmp-%d" % (path, os.getpid())
+    with open(tmp, "w") as handle:
+        handle.write("\n".join(lines) + "\n")
+    os.replace(tmp, path)
+
+
 def relay_sender(environ):
     """A function (name, text) -> None when the relay took it, else why
     not: forge-merger's sender (forge-router's poster, from the
@@ -1128,6 +1627,14 @@ def main(argv=None, out=print, err=None, environ=None, **hooks):
     parser.add_argument("--stray-depth", type=int, default=STRAY_DEPTH,
                         help="how many levels below --stray to search "
                              "(default %d)" % STRAY_DEPTH)
+    parser.add_argument("--remove-worktrees", type=float, metavar="DAYS",
+                        help="after the cache passes, remove each worktree "
+                             "unused for DAYS days that is clean, unlocked, "
+                             "no agent's, and whose commits are safe "
+                             "(designs/0075)")
+    parser.add_argument("--report-dirty", metavar="FILE",
+                        help="with --remove-worktrees, write the dirty "
+                             "worktrees it left, by owner, to FILE")
     parser.add_argument("--every-minutes", type=float,
                         help="skip the scan if every root is under "
                              "--high-water and the last was this recent")
@@ -1161,6 +1668,12 @@ def main(argv=None, out=print, err=None, environ=None, **hooks):
     if args.stray and (args.high_water is None or args.stray_depth < 1):
         err("%s: --stray needs --high-water, and --stray-depth must be "
             ">= 1" % PROG)
+        return 2
+    if args.remove_worktrees is not None and args.remove_worktrees <= 0:
+        err("%s: --remove-worktrees must be > 0" % PROG)
+        return 2
+    if args.report_dirty and args.remove_worktrees is None:
+        err("%s: --report-dirty needs --remove-worktrees" % PROG)
         return 2
     euid = hooks.pop("euid", None)
     euid = os.geteuid() if euid is None else euid
@@ -1204,6 +1717,12 @@ def main(argv=None, out=print, err=None, environ=None, **hooks):
         if not os.path.isdir(root):
             err("%s: %s is not a directory" % (PROG, root))
             return 2
+    if args.remove_worktrees is not None:
+        bad = forbidden_root(roots, environ)
+        if bad:
+            err("%s: --root %s overlaps %s; --remove-worktrees never "
+                "touches it" % (PROG, bad[0], bad[1]))
+            return 2
     now = hooks.get("now")
     now = time.time() if now is None else now
     usage = hooks.get("usage", used_percent)
@@ -1226,6 +1745,9 @@ def main(argv=None, out=print, err=None, environ=None, **hooks):
             err("%s: no configuration (%s); judging every worktree by --idle-hours"
                 % (PROG, e))
     send = hooks.pop("send", None)
+    git_run = hooks.pop("run", proc.sh)
+    merged_of = hooks.pop("merged_of", None)
+    agents = hooks.pop("agents", None)
     reported = []
     hooks = dict(hooks, now=now)
     cleared, kept, kib = prune(
@@ -1238,6 +1760,26 @@ def main(argv=None, out=print, err=None, environ=None, **hooks):
     for top in aged:
         trim_aged(top, args.aged_days * 86400, now=now,
                   dry_run=args.dry_run, out=out)
+    if args.remove_worktrees is not None:
+        if merged_of is None:
+            def merged_of(branch):
+                return merged_pull_requests(repo, token, branch)
+        if agents is None:
+            agents = supervisor_agents(supervisor_roots(roots, environ))
+        busy = hooks.get("busy")
+        tally = remove_worktrees(
+            roots, days=args.remove_worktrees, dry_run=args.dry_run, now=now,
+            busy=busy_paths() if busy is None else busy, run=git_run,
+            agents=agents, merged_of=merged_of, high_water=args.high_water,
+            low_water=args.low_water, usage=usage, out=out)
+        if args.report_dirty:
+            write_dirty_report(args.report_dirty, tally.dirty,
+                               days=args.remove_worktrees, now=now)
+        out("%s: worktrees: %s %d (%.1f GB), left dirty %d, left unpushed "
+            "%d, left live %d, refused %d" % (
+                PROG, "would remove" if args.dry_run else "removed",
+                tally.removed, tally.kib / 1048576, len(tally.dirty),
+                tally.unpushed, tally.live, tally.refused))
     if args.every_minutes is not None and not args.dry_run:
         mark_scan(stamp, now)
     if args.high_water is not None:
