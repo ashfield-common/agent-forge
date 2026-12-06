@@ -75,7 +75,8 @@ already reads.
    the login of the agent the turn goes to (the item owner, rule 26's
    `who`) or by the project's owner. Narrower than a comment on
    purpose: anyone who can read the item can react, and no other
-   agent's or account's 👍 can quiet a real reminder. As today, the answer holds until the
+   agent's or account's 👍 can quiet a real reminder.
+   As today, the answer holds until the
    lines change (restating the same numbers doesn't count, #624) or
    the blocker closes.
    The Router's turn text adds: "…say so here once, or react 👍 to the
