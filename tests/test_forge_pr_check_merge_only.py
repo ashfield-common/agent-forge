@@ -90,40 +90,90 @@ class Recognise(unittest.TestCase):
                                   FakeRun(*git_rules(**rules)))
 
     def test_a_clean_merge_onto_a_green_head(self):
-        self.assertEqual(self.check(green()), (FIRST, None))
+        self.assertEqual(self.check(green()), (FIRST, None, "main"))
 
     def test_a_full_green_counts_too(self):
         state = empty()
         state["results"][FIRST] = verdict(pr=7, tier="full")
-        self.assertEqual(self.check(state), (FIRST, None))
+        self.assertEqual(self.check(state), (FIRST, None, "main"))
 
     def test_not_a_merge(self):
         self.assertEqual(self.check(green(), parents=(FIRST,)),
-                         (None, "not a merge of two parents"))
+                         (None, "not a merge of two parents", None))
 
     def test_the_second_parent_is_not_on_the_default_branch(self):
-        # Such as an upper stack layer merging the layer below.
-        self.assertEqual(self.check(green(), on_main=False),
-                         (None, "its second parent is not on main"))
+        # Such as an upper stack layer merging the layer below, which
+        # has no green verdict of its own here.
+        self.assertEqual(self.check(green(), on_main=False), (
+            None, "its second parent is not on main, and has no green "
+            "verdict of its own here", None))
 
     def test_parents_that_conflict(self):
         self.assertEqual(self.check(green(), conflict=True),
-                         (None, "its parents conflict"))
+                         (None, "its parents conflict", None))
 
     def test_a_merge_resolved_or_changed_by_hand(self):
         self.assertEqual(self.check(green(), head_tree=TREE_2),
-                         (None, "it changes the merge of its parents"))
+                         (None, "it changes the merge of its parents", None))
 
     def test_a_first_parent_with_no_verdict_or_a_red_one(self):
         why = "its first parent bbbbbbbbbb has no green verdict here"
-        self.assertEqual(self.check(empty()), (None, why))
+        self.assertEqual(self.check(empty()), (None, why, None))
         state = empty()
         state["results"][FIRST] = verdict(pr=7, ok=False)
-        self.assertEqual(self.check(state), (None, why))
+        self.assertEqual(self.check(state), (None, why, None))
 
     def test_a_first_parent_green_with_other_steps(self):
         self.assertEqual(self.check(green(steps="0" * 16)), (
-            None, "its first parent's verdict is from other steps"))
+            None, "its first parent's verdict is from other steps", None))
+
+
+
+class GreenStackBase(unittest.TestCase):
+    """The amendment of 2026-12-05: a second parent not on the default
+    branch counts when it has a green verdict here of its own."""
+
+    def setUp(self):
+        merge_only_on(self)
+
+    def check(self, second, **rules):
+        state = green()
+        if second is not None:
+            state["results"][SECOND] = second
+        return pc.merge_only_from("/wt", SHA_A, state,
+                                  FakeRun(*git_rules(on_main=False, **rules)))
+
+    def test_a_clean_merge_of_a_green_stack_base(self):
+        for tier in ("quick", "full"):
+            self.assertEqual(self.check(verdict(pr=6, tier=tier)),
+                             (FIRST, None, "green head"))
+
+    def test_a_second_parent_not_green_here_of_its_own(self):
+        why = ("its second parent is not on main, and has no green "
+               "verdict of its own here")
+        for second in (None,                                   # unchecked
+                       verdict(pr=6, ok=False),                # red
+                       verdict(pr=6, steps="0" * 16),          # other steps
+                       verdict(pr=6, merge_only={"from": SHA_B,
+                                                 "steps": []}),  # narrowed
+                       verdict(pr=6, covered=SHA_B)):          # a cover
+            self.assertEqual(self.check(second), (None, why, None), second)
+
+    def test_the_other_tests_still_apply(self):
+        self.assertEqual(self.check(verdict(pr=6), conflict=True),
+                         (None, "its parents conflict", None))
+        self.assertEqual(self.check(verdict(pr=6), head_tree=TREE_2),
+                         (None, "it changes the merge of its parents", None))
+
+    def test_the_note_names_the_second_parent_s_kind(self):
+        for onto, note in (("main", " merge-only from bbbbbbbbbb (main)"),
+                           ("green head",
+                            " merge-only from bbbbbbbbbb (green head)"),
+                           (None, " merge-only from bbbbbbbbbb")):
+            record = {"merge_only": {"from": SHA_B, "steps": []}}
+            if onto:
+                record["merge_only"]["onto"] = onto
+            self.assertEqual(pc.merge_only_note(record), note)
 
 
 class Choose(unittest.TestCase):
@@ -210,14 +260,16 @@ class Worker(StateCase):
         record = self.state()["results"][SHA_A]
         self.assertEqual((record["tier"], record["ok"]), ("quick", True))
         self.assertEqual(record["merge_only"], {
-            "from": FIRST, "steps": ["fmt-check", "doc-check"]})
+            "from": FIRST, "steps": ["fmt-check", "doc-check"],
+            "onto": "main"})
         self.assertEqual(record["steps"], pc.steps_digest())
         self.assertIn("VERDICT #7 aaaaaaaaaa: green", self.logged())
-        self.assertIn(" merge-only from bbbbbbbbbb tier=quick", self.logged())
+        self.assertIn(" merge-only from bbbbbbbbbb (main) tier=quick",
+                      self.logged())
         final = self.posts[-1]
         self.assertEqual((final[1], final[3]), ("success", QUICK_CONTEXT))
         self.assertIn("merge-only from bbbbbbbbbb", final[2])
-        self.assertTrue(any("merge-only: a clean merge onto bbbbbbbbbb"
+        self.assertTrue(any("merge-only: a clean merge of main onto bbbbbbbbbb"
                             in line for line in self.lines))
         # The process's steps are the whole list again.
         self.assertEqual(len(pc.STEPS), 5)

@@ -2216,9 +2216,15 @@ def tier_note(record):
 
 def merge_only_note(record):
     """What a verdicts.log line adds for a merge-only run (designs/0067),
-    before its tier: ` merge-only from <first parent>`."""
+    before its tier: ` merge-only from <first parent>`, then, with the
+    amendment of 2026-12-05, `(main)` or `(green head)`: what its second
+    parent was, for merge_only_escapes."""
     got = record.get("merge_only")
-    return " merge-only from %s" % got["from"][:10] if got else ""
+    if not got:
+        return ""
+    onto = got.get("onto")
+    return " merge-only from %s%s" % (got["from"][:10],
+                                      " (%s)" % onto if onto else "")
 
 
 def run_tier(record):
@@ -9881,36 +9887,54 @@ def prune_logs(state_dir, when):
             shutil.rmtree(path, ignore_errors=True)
 
 
+def own_green(state, sha):
+    """Whether `sha` has a green verdict here from a run of its own, with
+    the steps' digest of now: not a batch's cover, and not a merge-only
+    run (designs/0067, amendment of 2026-12-05)."""
+    record = state["results"].get(sha) or {}
+    return (record.get("ok") is True and not record.get("covered")
+            and not record.get("merge_only")
+            and record.get("steps") == steps_digest())
+
+
 def merge_only_from(wt, sha, state, run=sh):
-    """designs/0067: (first parent, None) when head `sha` is merge-only,
-    or (None, why not). A merge-only head is a two-parent commit whose
-    second parent is on the default branch (an ancestor of its remote
-    ref), whose tree is exactly `git merge-tree --write-tree` of its
-    parents (no conflict resolved by hand), and whose first parent has
-    a green verdict here, at any tier, taken with the steps' digest of
-    now. The first failing test decides, in that order."""
+    """designs/0067: (first parent, None, onto) when head `sha` is
+    merge-only, onto being "main" or "green head", or (None, why not,
+    None). A merge-only head is a two-parent commit whose second parent
+    is on the default branch (an ancestor of its remote ref) or, with
+    the amendment of 2026-12-05, has a green verdict here of its own
+    (own_green: such as the head of the stack layer below), whose tree
+    is exactly `git merge-tree --write-tree` of its parents (no
+    conflict resolved by hand), and whose first parent has a green
+    verdict here, at any tier, taken with the steps' digest of now. The
+    first failing test decides, in that order."""
     got = run(["git", "-C", wt, "rev-list", "--parents", "-n", "1", sha])
     commits = (got.stdout or "").split() if got.returncode == 0 else []
     if len(commits) != 3:
-        return None, "not a merge of two parents"
+        return None, "not a merge of two parents", None
     first, second = commits[1], commits[2]
     if run(["git", "-C", wt, "merge-base", "--is-ancestor", second,
-            "refs/remotes/origin/" + MAIN]).returncode != 0:
-        return None, "its second parent is not on %s" % MAIN
+            "refs/remotes/origin/" + MAIN]).returncode == 0:
+        onto = "main"
+    elif own_green(state, second):
+        onto = "green head"
+    else:
+        return None, ("its second parent is not on %s, and has no green "
+                      "verdict of its own here" % MAIN), None
     got = run(["git", "-C", wt, "merge-tree", "--write-tree", first, second])
     merged = (got.stdout or "").split("\n", 1)[0].strip() \
         if got.returncode == 0 else None
     if merged is None:
-        return None, "its parents conflict"
+        return None, "its parents conflict", None
     if merged != tree_of(wt, sha, run):
-        return None, "it changes the merge of its parents"
+        return None, "it changes the merge of its parents", None
     record = state["results"].get(first) or {}
     if record.get("ok") is not True:
         return None, "its first parent %s has no green verdict here" \
-            % first[:10]
+            % first[:10], None
     if record.get("steps") != steps_digest():
-        return None, "its first parent's verdict is from other steps"
-    return first, None
+        return None, "its first parent's verdict is from other steps", None
+    return first, None, onto
 
 
 def choose(wt, sha, state_dir, run=sh, names=None, since=None):
@@ -11190,19 +11214,23 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
                 % (MAIN, merge["base"][:10], checked[:10]))
         # designs/0067: a clean merge of the default branch onto a green
         # head runs only checks.merge_only's steps, from its first parent.
-        merge_from = None
+        merge_from = merge_onto = None
         if MERGE_ONLY is not None and quick and not (ahead or main or warm):
             with state_lock(state_dir):
                 known = load(state_dir)
             if RERUN_LABEL and forced(known, sha):
                 why = "labels.rerun asks for a whole run"
             else:
-                merge_from, why = merge_only_from(wt, sha, known, run)
+                merge_from, why, merge_onto = merge_only_from(
+                    wt, sha, known, run)
             if merge_from is not None:
                 STEPS = [s for s in STEPS if s[0] in MERGE_ONLY]
-                out("  merge-only: a clean merge onto %s, green here; "
-                    "running %s" % (merge_from[:10], ", ".join(
-                        s[0] for s in STEPS) or "no step"))
+                out("  merge-only: a clean merge of %s onto %s, green "
+                    "here; running %s" % (
+                        MAIN if merge_onto == "main" else "a green head",
+                        merge_from[:10],
+                                          ", ".join(s[0] for s in STEPS)
+                                          or "no step"))
             else:
                 out("  not merge-only: %s" % why)
         fresh = FRESH_WAIT is not None and DEPENDS and not main
@@ -11728,7 +11756,8 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
                 # Still a quick verdict to every reader of `tier`: it
                 # stands for no train, and no full run takes it.
                 record["merge_only"] = {"from": merge_from,
-                                        "steps": [s[0] for s in STEPS]}
+                                        "steps": [s[0] for s in STEPS],
+                                        "onto": merge_onto}
             if main:
                 record["main"] = True
                 if ok:

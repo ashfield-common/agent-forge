@@ -1727,7 +1727,11 @@ meaning a normal quick run:
 
 1. it has exactly two parents;
 2. its second parent is on the default branch (an ancestor of the
-   remote's default branch);
+   remote's default branch), or has a green verdict here from a run of
+   its own, such as the head of the stack layer below (designs/0067,
+   amendment of 2026-12-05): with today's steps digest, and neither a
+   batch's cover nor itself a merge-only run, so a stack can't climb on
+   narrowed runs alone;
 3. `git merge-tree --write-tree` of its parents succeeds and gives the
    head's own tree, so no conflict was resolved by hand;
 4. its first parent has a green verdict here, at any tier, taken with
@@ -1742,8 +1746,10 @@ steps also get `CHECK_MERGE_ONLY`, the first parent. A head that
 `labels.rerun` forces runs as any other.
 
 Its verdict is a quick one (`tier` "quick") with `merge_only`
-(`from`, the first parent, and `steps`, the steps it allowed); its
-`verdicts.log` line says `merge-only from <sha>` before its tier, and
+(`from`, the first parent, `steps`, the steps it allowed, and `onto`,
+`main` or `green head`, what its second parent was); its
+`verdicts.log` line says `merge-only from <sha> (main)` or `(green
+head)` before its tier, and
 its status `green on <host> merge-only from <sha>`. It is posted on
 the quick context as any quick verdict, stands for no train, and is
 never matched to another head by its tree. The Merger's trains and
