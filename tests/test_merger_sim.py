@@ -167,6 +167,36 @@ class TopsByTree(unittest.TestCase):
         self.assertEqual((sim.top_runs, sim.stopped), (1, 0))
 
 
+class HeldSuspect(unittest.TestCase):
+    """agent-forge #788: a red train's member whose label goes while the
+    search runs (merge.only_labels) can never merge; kept a suspect, its
+    prefixes ran and went green but no train could take them, and the
+    queue stood still."""
+
+    def test_a_suspect_held_mid_search_leaves_it(self):
+        m = ms.load_merger()
+        m.configure(ms.project(
+            {"own_head_green": False, "only_labels": ["go"]}, quick=True,
+            batch=7, batches=2, train_merge=True, bypass_search=True,
+            layers_need_own_green=False, search_cuts=5))
+        # #1 and #5 clash: the train of seven is red, and #5 is the one.
+        s = [(0, "open", (1, None, False, False, False, True, "x"))]
+        s += [(0, "open", (n,)) for n in (2, 3, 4)]
+        s += [(0, "open", (5, None, False, False, False, True, "x"))]
+        s += [(0, "open", (n,)) for n in (6, 7)]
+        s += [(0, "label", (n, "go")) for n in range(1, 8)]
+        # The search starts at 08:12; #2's label goes during it.
+        s += [(14, "unlabel", (2, "go"))]
+        with tempfile.TemporaryDirectory() as root:
+            sim = ms.Sim(m, root, s, quick_minutes=3,
+                         minutes=lambda n, top: 12, slots=8)
+            got = sim.run(150)
+            states = {n: p["state"] for n, p in sim.world.prs.items()}
+        self.assertEqual(states, {1: "MERGED", 2: "OPEN", 3: "MERGED",
+                                  4: "MERGED", 5: "OPEN", 6: "MERGED",
+                                  7: "MERGED"}, "\n".join(got.lines))
+
+
 class Trains(unittest.TestCase):
     """merge.test_ahead.train_merge, as GitHub takes it: the train's
     commits pushed to the simulated remote, its pull request opened and
