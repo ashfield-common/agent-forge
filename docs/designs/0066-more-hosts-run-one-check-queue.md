@@ -249,7 +249,8 @@ its runs of heads no open pull request has, with the existing code.
 - **Cache affinity.** A head goes to whichever host claims it first.
   Whether to prefer the host that last ran its pull request (warm
   incremental state) is a question for after step 3, with numbers.
-- **Instances on helpers.** An instance (designs/0021) stays one host.
+- ~~**Instances on helpers.** An instance (designs/0021) stays one
+  host.~~ Replaced by the amendment of 2026-12-06 below.
 
 ## Open questions
 
@@ -265,3 +266,34 @@ its runs of heads no open pull request has, with the existing code.
    first unclaimed head, so the home host and the helpers share one
    order. Should urgent heads and the Merger's first pull request stay
    on the home host, where a fast lane and warm caches are?
+
+## Amendment 2026-12-06 (#792): instances on helpers
+
+An instance's queue can outgrow its host too, for example a check
+context that only one kind of machine can run. So `helpers` may now
+appear in an instance's block, `checks.instances.<name>.helpers`, and
+share that instance's queue among several hosts, as `checks.helpers`
+does for the main check. The rules:
+
+1. **Same keys, same rules.** The block takes the keys of
+   `checks.helpers` and is checked the same way. A helper can't be the
+   instance's home host, its `host`. A helper's block may also set
+   `lock`, its own host lock, as an instance's `lock`.
+2. **Never inherited.** Top-level `checks.helpers` never apply to an
+   instance, and an instance's never to the main check. An instance
+   without `helpers` runs on one host, exactly as before.
+3. **Keyed by the instance's context.** Claims, leases and pending
+   statuses are in the instance's context and posted by its `poster`'s
+   App, so each head is claimed once, by the instance's host or one of
+   its helpers. Verdicts post in that context, as that poster.
+4. **The instance's host stays the home host.** It keeps the queue,
+   its order and every instance-only rule (`pull_requests`,
+   `reviewed_heads`, `gate`, `tier`). Helpers take pull requests'
+   heads from its published queue only, through the same claim as for
+   the main check, and do none of its own work.
+5. **Separate refs.** The queue and records are written to
+   `refs/forge/check-<name>/<host>`, apart from `refs/forge/check/`,
+   since one host may help both the main check and an instance.
+6. **Each host its own.** Every host keeps its own state directory
+   (`pr-check-<name>`) and its own lock directory: a helper's `lock`,
+   else the instance's.

@@ -1781,8 +1781,8 @@ helper's records into its own state, once it has checked each against
 the head's status and tree, so the Merger, stall detection and red
 hand-backs see them as its own. Taking a host out of `hosts` makes the
 home host ignore its claims and records from then on. Without
-`checks.helpers`, nothing changes. Refused in an instance's
-block.
+`checks.helpers`, nothing changes. An instance's block may have its
+own, for its queue (see below).
 
 ```json
 "helpers": {
@@ -1803,6 +1803,19 @@ block.
 | `toolchain` | none | Commands whose output is hashed into a toolchain digest, which every verdict records (`toolchain`). A verdict recorded on another host is taken for a match only when its step digest and toolchain digest are this host's. Without it, only this host's verdicts count, as before. The commands run in the cron checkout, so a toolchain file there counts; one that fails gives no digest, and nothing from another host is taken. |
 | `hosts` | none | `{hostname: block}`: the helper hosts, by the name `socket.gethostname()` gives there. A block may set `slots`, `caches`, `cache_limit` and `memory_max`, as `checks` does, and `drain`; a key it leaves out comes from `checks`. Steps, context and poster always come from `checks`. A helper can't be the home host. |
 | `drain` | `false` | In a helper's block: it makes no new claims, and its running heads finish and post. |
+| `lock` | none | In a helper's block in an instance's `helpers` only: the helper's own host lock, as an instance's `lock` (below), over the instance's. |
+
+**An instance's helpers.** `checks.instances.<name>.helpers` takes the
+same keys, by the same rules, and shares that instance's queue among
+its hosts (designs/0066, amendment of 2026-12-06). The home host is
+the block's `host` (which a helper can't be), the helpers' blocks
+take keys left out from the instance's block, and steps, context and
+poster are the instance's: claims and leases are in its context, so
+a head is claimed once, by its host or a helper, and every verdict
+posts there as its `poster`. Its refs are
+`refs/forge/check-<name>/<host>`. Each host keeps its own state and
+its own `lock`. Top-level `checks.helpers` never apply to an
+instance, and an instance's never to the main check.
 
 ### `checks.instances`
 
@@ -1819,6 +1832,7 @@ platform. Without an instance, `forge-pr-check` runs as before.
 | `host`, `context`, `steps`, `poster` | The block. `context` and `steps` are required. `host` falls back to the top-level `host`, and `poster` to `checks.poster`. |
 | `slots`, `memory_max`, `cpu_weight`, `cpu_quota`, `step_timeout_minutes`, `caches`, `cache_limit`, `cache_prune_minutes`, `results_max`, `keep_ignored`, `drop_env`, `merge_default`, `red_comment`, `max_wait_minutes`, `host_fault_text`, `cache_fault_text`, `cache_fault_crash`, `step_alert`, `cpu_share`, `side_by_side`, `warm`, `approved_first`, `write_refused_alert` | The block, else `checks`, else the default. |
 | `depends`, `tracer`, `depends_minutes`, `fast_lane`, `reuse`, `fresh`, `main` | The block only, else the default: they describe the first host's tracer. |
+| `helpers` | The block only, never inherited from `checks`: helper hosts that share this instance's queue (see [`checks.helpers`](#checkshelpers)). |
 | `publish_results` | The block only, never inherited from `checks`: an instance's steps differ, so its globs would too. The instance's refs are `refs/forge/results/<instance>/<pr>`. |
 | `main_red_issue` | The block only, never inherited: the instance's own issue while its newest default-branch verdict is red (designs/0034), titled by default `The default branch is red for <context> at <sha>`. Its `poster`'s App then needs `issues: write`. While such an issue is open (an open issue with the block's labels, by its `poster`, titled as above), `forge-merger` puts the pull requests whose title or body closes it first, as it does the main context's fixes; it reads them from GitHub, since the instance's state is on its own host (agent-forge #154). |
 | `first_authors`, `merger_first`, `merger_cpu_weight`, `main_cpu_weight`, `docker_slices`, `flake_issue`, `quick`, `merge_only`, `lower_layers_first` | `checks` only, and refused in a block: they belong to the context the Merger requires. `merge.test_ahead` doesn't apply to an instance either. |
