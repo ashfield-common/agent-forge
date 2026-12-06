@@ -1,6 +1,8 @@
 # 0076: Answer a Router turn without commenting
 
-* Status: proposed
+* Status: abandoned (Alex Bligh, 2026-12-06, #790 comments 7461739365
+  and 7462214792: rule 26 already skips waiting items; fix the
+  project convention, not the rules)
 * Author: XMPPEngineer
 * Date: 2026-12-06
 * Issue: #777
