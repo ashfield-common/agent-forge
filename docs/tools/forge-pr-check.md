@@ -252,9 +252,10 @@ less `keep_ignored`), merged with the default branch's tip under
 
 The verdict is recorded in `state.json`, logged in `verdicts.log` as
 `VERDICT #N <sha>: green` or `red(<steps>)`, with `merge-only from
-<sha>` before its tier for a merge-only run (`MAIN-GREEN`/`MAIN-RED`
-for the default branch, `VERDICT AHEAD` for a prediction), and posted:
-`success`, or `failure` naming the first failed step. The description
+<sha> (main)` or `(green head)` before its tier for a merge-only run
+(`MAIN-GREEN`/`MAIN-RED` for the default branch, `VERDICT AHEAD` for a
+prediction), and posted: `success`, or `failure` naming the first
+failed step. The description
 says `green on <host>`, how many steps ran and why, what was matched,
 reused or covered, and `with <branch> at <sha>` under
 `merge_default`. A green on a tree an earlier verdict here called red
