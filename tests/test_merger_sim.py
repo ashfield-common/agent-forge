@@ -590,3 +590,40 @@ class UrgentSpare(unittest.TestCase):
         self.assertFalse(any("SPARE" in l for l in got.lines))
         self.assertEqual(said, [])
         self.assertEqual(at, at_off)
+
+
+class SuspectsOwnFirst(unittest.TestCase):
+    """merge.test_ahead.suspects_own_first (designs/0073): a red train's
+    suspects' own heads run early, so a suspect red on its own is handed
+    back before the search's prefixes reach it."""
+
+    def handed_back(self, on):
+        # Twelve unreviewed heads wait for the quick check before the
+        # train's members; #8, the train's last, is red on its own, and
+        # boards before its own run (own_head_green false).
+        scenario = [(0, "open", (n, None, False, False, False, False))
+                    for n in range(11, 23)]
+        scenario += [(1, "open", (n, None, False, n == 8))
+                     for n in range(1, 9)]
+        m = ms.load_merger()
+        m.configure(ms.project({"own_head_green": False}, quick=True,
+                               batch=8, batches=1,
+                               layers_need_own_green=False,
+                               suspects_own_first=on))
+        with tempfile.TemporaryDirectory() as root:
+            got = ms.Sim(m, root, scenario, slots=2, later_first=0,
+                         minutes=12, quick_minutes=2,
+                         suspects_own_first=on).run(300)
+        self.assertEqual(got.broken, [], figures(got))
+        red = [l for l in got.lines if "BATCH #1..#8: top red" in l]
+        back = [l for l in got.lines if l[6:].startswith("SUSPECT-RED #8")]
+        self.assertTrue(red and back, "\n".join(got.lines))
+        return red[0][:5], back[0][:5], got
+
+    def test_the_hand_back_comes_before_the_search_reaches_it(self):
+        red_off, off, _ = self.handed_back(False)
+        red_on, on, got = self.handed_back(True)
+        self.assertEqual(red_on, red_off)
+        self.assertLess(on, off)
+        self.assertTrue(any(l[:5] == on and "#8's own head is red" in l
+                            for l in got.lines), "\n".join(got.lines))

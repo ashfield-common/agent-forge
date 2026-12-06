@@ -62,6 +62,15 @@ Merger's writes, GitHub's answers and the build check's verdicts meet.
   many as are running or waiting to start; heads and the background
   fill the rest.
 
+  With `suspects_own_first` (read from `merge.test_ahead` in a replay;
+  designs/0073), each suspect in the Merger's `suspects.json`, at the
+  head the search holds, runs on its own: a batch's cover is moved
+  aside and the head queued, posting nothing over the cover, and it is
+  neither held for nor covered by a batch. It goes first among the
+  heads, in the search's order, after the Merger's own and the tops
+  that go before heads; it gets its cover back if it stops being a
+  suspect before its run starts.
+
   With `stop_spent`, a run of a top the Merger no longer predicts, or
   of a head no pull request has any more, stops. `background` is
   other work in the same slots, queued at its minute.
