@@ -505,6 +505,20 @@ reused here), and add the same cron line as the home host's on it,
 with its own cron checkout. To take it out, set `drain`, wait for its
 runs to post, then remove its block and its cron line.
 
+**An instance's helpers** (`checks.instances.<name>.helpers`, the
+amendment of 2026-12-06 to designs/0066) work the same way for that
+instance's queue. With `--instance <name>`, the home host is the
+block's `host` and the helpers are the block's own `hosts`; the
+top-level `checks.helpers` play no part. Claims, leases and pending
+statuses are in the instance's context, so each head is claimed once,
+by the instance's host or one of its helpers, and verdicts post in
+that context as the instance's `poster`. The shared refs are
+`refs/forge/check-<name>/<host>`, apart from the main check's, since
+one host may serve both. Each host keeps its own state directory
+(`pr-check-<name>`) and its own `lock`: a helper's block may set one
+over the instance's. A helper takes pull requests' heads only, as for
+the main check.
+
 ## State and logs
 
 In the state directory (`--state-dir`):
