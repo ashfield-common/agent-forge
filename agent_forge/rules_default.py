@@ -1855,12 +1855,28 @@ def issue_blocker_state(issue):
         if not any(merger.BLOCKED_LINE_RE.match(l)
                    for l in text.splitlines()):
             continue
-        found = merger.blocked_numbers(text)
+        found = merger.blocked_numbers(text) | noted_numbers(text)
         if found or merger.UNBLOCK_RE.search(text):
             if not seen or found != named:
                 named, written = found, when
             seen = True
     return named, written
+
+
+# The numbers opening a `Blocked-by:` line that goes on with a note,
+# `Blocked-by: #916 (the settings PR)`. The Merger holds on such a line
+# (agent-forge #556); the Router skipped it and said "nothing blocks it"
+# (agent-forge #799).
+NOTED_BLOCKED_RE = re.compile(
+    r"^\**Blocked-by:\**\s*(#\d+(?:\s*(?:,|;|&|\band\b)?\s*#\d+)*)\b",
+    re.MULTILINE | re.IGNORECASE)
+
+
+def noted_numbers(text):
+    """The numbers that open each `Blocked-by:` line in `text`, whatever
+    follows them."""
+    return {int(n) for m in NOTED_BLOCKED_RE.finditer(text)
+            for n in re.findall(r"#(\d+)", m.group(1))}
 
 
 def blockers_of(item):
