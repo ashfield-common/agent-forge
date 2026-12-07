@@ -10,8 +10,8 @@ is a Cargo profile directory (`debug/` or `release/` holding
 `.fingerprint/` or `.cargo-lock`) in an untagged one. Source, git data
 and anything written by hand are never touched, so a wrong decision
 costs one rebuild. Optional passes clear more while the disk
-is too full, clear shared target directories, and age out untagged
-caches such as Go's.
+is too full, clear shared target directories, age out untagged
+caches such as Go's, and remove finished worktrees themselves.
 
 ## Usage
 
@@ -22,7 +22,9 @@ caches such as Go's.
                        [--alert-percent PCT] [--alert-to NAME ...]
                        [--stray DIR ...] [--stray-depth N]
                        [--every-minutes N]
-                       [--aged-cache DIR ...] [--aged-days D] [--dry-run]
+                       [--aged-cache DIR ...] [--aged-days D]
+                       [--remove-worktrees DAYS [--report-dirty FILE]]
+                       [--dry-run]
 
 Run it from cron through `forge-cron-run`, so it finds the project's
 configuration (for the pull-request state) in the cron checkout. Hourly,
@@ -63,7 +65,9 @@ To see what it would clear, run it by hand with `--dry-run`.
 | `--every-minutes N` | off | Skip the run when every root is under `--high-water` (or no `--high-water` is given) and the last full scan was less than `N` minutes ago. Above 0. |
 | `--aged-cache DIR` | none | An untagged cache, such as `GOCACHE`, whose files are deleted once `--aged-days` old. Repeatable. |
 | `--aged-days D` | `5` | Days unused before an `--aged-cache` file is deleted. Above 0. |
-| `--dry-run` | off | Report what would be cleared, and delete nothing. |
+| `--remove-worktrees DAYS` | off | After the cache passes, remove each worktree under a `--root` unused for `DAYS` days that is clean, unlocked, nobody's working directory and whose commits are safe. See "Finished worktrees" below. Above 0; 7 is a reasonable start. |
+| `--report-dirty FILE` | none | With `--remove-worktrees`, write the dirty worktrees it left, grouped by owner, to `FILE`. |
+| `--dry-run` | off | Report what would be cleared or removed, and delete nothing. |
 
 ## Environment
 
@@ -72,7 +76,9 @@ To see what it would clear, run it by hand with `--dry-run`.
 | `FORGE_CONFIG`, `FORGE_PROJECT_ROOT` | Where to find the configuration ([config.md, Finding it](../config.md#finding-it)). Under `forge-cron-run` it is found in the cron checkout. |
 | `FORGE_AGENT`, `GH_TOKEN` | The token the pull-request state is read with: `FORGE_AGENT`'s App token if it mints, else `GH_TOKEN`, else none. |
 | `FORGE_GITHUB_API` | The GitHub API base. |
-| `FORGE_STATE_DIR`, `XDG_STATE_HOME`, `HOME` | Where the time of the last full scan is kept (below). |
+| `FORGE_STATE_DIR`, `XDG_STATE_HOME`, `HOME` | Where the time of the last full scan is kept (below). With `--remove-worktrees`, agent-forge's state directory, where the build check's slots are, which no `--root` may overlap. |
+| `FORGE_CRON_CHECKOUT` | With `--remove-worktrees`, the cron checkout, which no `--root` may overlap. |
+| `CLAUDE_AGENTS_CONFIG` | With `--remove-worktrees`, the agent supervisor's settings file, for its `AGENTS_ROOT` (default `~/.config/claude-agents/config.env`). |
 
 It also reads `CARGO_TARGET_DIR` from other processes' environments,
 for `--shared`. With `--alert-to`, `FORGE_ROUTER_RELAY` overrides
@@ -80,7 +86,8 @@ for `--shared`. With `--alert-to`, `FORGE_ROUTER_RELAY` overrides
 
 ## Configuration
 
-Only `repo`, and through it the read token
+Only `repo`, and through it the read token (for the pull-request
+state, and with `--remove-worktrees` for merged pull requests)
 ([config.md, Keys](../config.md#keys)), and, with `--alert-to`,
 `agents` and `relay`. Without a configuration, it
 says so on stderr and judges every worktree by `--idle-hours`. It has
@@ -239,6 +246,79 @@ a symbolic link, and a link is judged by its own times, so nothing
 outside the directory is touched. A link, `/` or the home directory as
 the cache itself is refused (exit 2).
 
+### Finished worktrees (`--remove-worktrees`)
+
+Agents make a worktree per task, and once its caches are cleared the
+tree itself, its source, stays. On a busy host the trees alone fill
+the disk. With `--remove-worktrees DAYS`, after every cache pass, each
+candidate is removed when **all** of these hold.
+
+A candidate is a directory directly under a `--root` whose `.git` is a
+file: a linked worktree. A main checkout (a `.git` directory), a
+symbolic link, and anything outside the roots never is. A `--root`
+that is, holds or is inside the cron checkout (`FORGE_CRON_CHECKOUT`)
+or agent-forge's state directory, where the build check's slots are,
+is refused (exit 2).
+
+1. **Old.** No file in it was read or written for `DAYS` days: the
+   newest atime or mtime of its files, git data excluded. The atime of
+   `.gitignore` and `.gitattributes` isn't counted, since this pass's
+   own `git status` reads them; their mtime is.
+2. **Unused.** No process has its working directory or a file open
+   inside it (as rule 1 of the cache pass), and `git worktree list`
+   doesn't show it `locked`.
+3. **Clean.** No merge, rebase, cherry-pick, revert or bisect is under
+   way in it (its git directory holds no `rebase-merge`,
+   `rebase-apply`, `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD` or
+   `BISECT_LOG`; a rebase stopped at an `edit` shows nothing in `git
+   status`), and `git status --porcelain --untracked-files=all
+   --ignored` shows nothing but ignored files inside build output the
+   cache pass would clear (a directory with a valid `CACHEDIR.TAG`, or
+   a Cargo profile directory). `git worktree remove` deletes ignored
+   files too, so a `.env`, notes or scratch data under an ignored path
+   keeps the tree. Anything git can't answer counts as dirty.
+4. **No agent's.** No agent in the agent supervisor's records has its
+   working directory in it, whether running, idle, stopped or retired:
+   an agent between turns has no process there, but the tree is still
+   its own. The records are each `<id>.json` beside an `<id>.worktree`
+   (a directory, or a link to one) in each `--root`, in the
+   supervisor's `AGENTS_ROOT` (read from its settings file), and in
+   their `.retired` directories.
+5. **Its commits are safe**, after one `git fetch --all` per
+   repository: HEAD is on a remote-tracking branch (`git branch -r
+   --contains HEAD`), or the tree's branch heads a merged pull request
+   (read from the configuration's repository) and the change from
+   `git merge-base HEAD <merge>^1` to HEAD has the same `git patch-id
+   --stable` as the merge commit's own change. So a squash merge whose
+   remote branch was deleted counts, but only when it is exactly this
+   tree's work. A detached HEAD qualifies the same way. If the fetch
+   fails, its repository's trees stay.
+
+The trees that qualify go oldest first, each with `git -C <main
+checkout> worktree remove <path>`, never `--force`, then one `git
+worktree prune` per repository. If git refuses, the tree stays and the
+refusal is logged. The branch a tree had out is left alone. Without
+`--high-water` every tree that qualifies goes. With it, trees go only
+from a filesystem at least `--high-water` used, and only until it is
+under `--low-water`, so a host with room keeps recent trees for reuse.
+
+The checks run in that order, and a tree is counted under the first it
+fails: **dirty** (3), **unpushed** (5), **live** (2 and 4, a locked
+tree included), or **refused** (git can't find its repository, doesn't
+list it, or refused to remove it). A tree too young isn't counted. A
+dirty tree is never touched. With `--report-dirty FILE`, the dirty
+trees are written to `FILE`, replaced whole each run, grouped by the
+agent the supervisor records for the tree, else by the tree's name up
+to its first `-`, `_` or `.`, the largest group first:
+
+    # forge-prune-builds: dirty worktrees unused for 7 days or more, by owner, at 2026-12-06T10:00:00Z
+
+    alice: 2
+      /home/build/agents/alice-0089  unused 12 days: 1 untracked (e.g. notes.txt)
+      /home/build/agents/alice-0091  unused 9 days: 1 changed (e.g. src/lib.rs)
+
+A dry run writes the report too, and changes nothing else.
+
 ### Output
 
 One line per cache cleared or kept, with the reason (`busy`,
@@ -248,8 +328,14 @@ per aged cache, and a total:
 
     forge-prune-builds: cleared 3, kept 7, 41.2 GB
 
-A dry run says `would clear`, and under pressure estimates the usage it
-would reach from the sizes.
+With `--remove-worktrees`, one line per tree removed or refused, and
+before the total:
+
+    forge-prune-builds: worktrees: removed 12 (3.4 GB), left dirty 2, left unpushed 1, left live 3, refused 0
+
+A dry run says `would clear` and `would remove`, gives the reason each
+other tree stays, and under pressure estimates the usage it would
+reach from the sizes.
 
 ## State and logs
 
@@ -267,7 +353,7 @@ Under `forge-cron-run`, the output goes to
 | Status | Meaning |
 | --- | --- |
 | 0 | The scan finished, whatever it cleared or kept, or it was skipped by `--every-minutes`. |
-| 2 | Bad arguments (thresholds out of order, flags missing their partner), a `--root`, `--shared` or `--stray` that isn't a directory, an `--aged-cache` that isn't a cache directory, or `--stray` run as root. |
+| 2 | Bad arguments (thresholds out of order, flags missing their partner), a `--root`, `--shared` or `--stray` that isn't a directory, an `--aged-cache` that isn't a cache directory, `--stray` run as root, or, with `--remove-worktrees`, a `--root` overlapping the cron checkout or agent-forge's state directory. |
 
 ## See also
 
@@ -275,4 +361,6 @@ Under `forge-cron-run`, the output goes to
   clearing idle worktrees
 * [designs/0041](../designs/0041-clear-build-output-before-the-disk-fills.md),
   pressure, shared caches and live trimming
+* [designs/0075](../designs/0075-remove-finished-agent-worktrees.md),
+  removing finished worktrees
 * [forge-host-settings](forge-host-settings.md), to track the cron line
