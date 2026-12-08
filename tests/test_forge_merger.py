@@ -168,6 +168,21 @@ class LoginAndMarkers(unittest.TestCase):
                          REVIEWER)
         self.assertEqual(m.login({"author": {"login": REVIEWER}}), REVIEWER)
 
+    def test_app_prefix_is_dropped(self):
+        # gh gives an App's pull request author as "app/<slug>" and its
+        # comments' as "<slug>": both must read as the same login, or the
+        # author's own comment after an approval holds the pull request.
+        self.assertEqual(m.login({"author": {"login": "app/" + REVIEWER}}),
+                         REVIEWER)
+
+    def test_an_app_authors_own_comment_never_holds(self):
+        pr = {"author": {"login": "app/author-app"}, "number": 1,
+              "comments": [{"author": {"login": "author-app"},
+                            "body": "a note", "createdAt": "2026-01-02T00:00:00Z"}],
+              "reviews": []}
+        approval = {"submittedAt": "2026-01-01T00:00:00Z"}
+        self.assertEqual(m.said_since(pr, approval), [])
+
     def test_a_deleted_author_is_empty(self):
         self.assertEqual(m.login({"author": None}), "")
         self.assertEqual(m.login(None), "")
