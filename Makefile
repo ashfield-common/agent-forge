@@ -4,8 +4,12 @@ PYTHON ?= python3
 .PHONY: all test check-neutral replay-compare
 all: test check-neutral
 
+# The tests, one per worker process, in parallel (tools/run-tests,
+# agent-forge #804): JOBS workers, default $CHECK_CPUS or every CPU.
+# JOBS=1 runs them in one process, in order.
+JOBS ?=
 test:
-	$(PYTHON) -W error::ResourceWarning -m unittest discover -s tests -t . -q
+	$(PYTHON) -W error::ResourceWarning tools/run-tests $(if $(JOBS),-j $(JOBS))
 
 check-neutral:
 	tools/check-neutral
