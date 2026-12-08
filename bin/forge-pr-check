@@ -272,9 +272,11 @@ matched nor covered and reuses no step (`reruns.<sha>.force`), since
 its tree and steps are green here already and would only be posted
 green again; it says `(run again after green)`. Under `checks.quick`,
 the head of one of the Merger's red suspects (its `red-suspects.json`)
-runs again on the full tier, forced, in a full slot and never the
-lane or a quick slot (`reruns.<sha>.full`; designs/0044, second
-amendment): only a full green releases a suspect, and its verdict
+runs again on the full tier, forced, in a full slot here and never
+the lane, a quick slot or a helper, which runs what it takes from the
+published queue on the quick tier (`reruns.<sha>.full`; designs/0044,
+second amendment; agent-forge #803): only a full green releases a
+suspect, and its verdict
 answers the quick context too. On a head given up on (failures
 to prepare it, or host faults: neither its own) the label clears those
 counts, so the head is tried again in its old place; the tick logs
@@ -5588,12 +5590,16 @@ def queue_items(state_dir, merger_dir, when, busy=()):
     `next_head` would start them, as the home host publishes them:
     [{pr, sha, since, urgent}]. Not a head a slot runs (`busy`) or one
     just started, one another host's claim holds, one given up on, a
-    default-branch head, a prediction, or one held (checks.fresh)."""
+    default-branch head, a prediction, or one held (checks.fresh). Nor
+    a red suspect's full rerun (`full_rerun`): under checks.quick a
+    helper runs what it takes on the quick tier, and only a full green
+    releases a suspect, so it runs here, in a full slot (agent-forge
+    #803)."""
     with state_lock(state_dir):
         state = load(state_dir)
     taken = set(busy) | claimed_elsewhere(state, when) | {
         sha for sha, w in state["waiting"].items()
-        if w.get("held") or w.get("main")}
+        if w.get("held") or w.get("main") or full_rerun(state, sha)}
     first_pr = merger_first(merger_dir, when) if merger_dir else None
     blocked = merger_blocked(merger_dir, when) \
         if merger_dir and (APPROVED_FIRST or ORDER == "merge") else set()
