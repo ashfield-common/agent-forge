@@ -1974,8 +1974,12 @@ def iso(when):
 
 def login(node):
     """The author's login without GitHub's "[bot]" suffix, which REST
-    adds and GraphQL leaves off, or "" for a deleted account."""
+    adds and GraphQL leaves off, or gh's "app/" prefix, which `gh pr
+    view` puts on an App's pull request but not on its comments or
+    reviews; or "" for a deleted account."""
     name = ((node or {}).get("author") or {}).get("login") or ""
+    if name.startswith("app/"):
+        name = name[len("app/"):]
     return name[:-len("[bot]")] if name.endswith("[bot]") else name
 
 
