@@ -135,6 +135,22 @@ class Publish(StateCase):
         self.assertEqual(pc.queue_items(self.state_dir, None, T0, {SHA_B}),
                          [items[1]])
 
+    def test_a_red_suspects_full_rerun_stays_home(self):
+        # agent-forge #803: a helper under checks.quick runs what it
+        # takes on the quick tier, and a quick green releases no suspect.
+        self.waiting()
+        state = self.state()
+        state["reruns"] = {SHA_B: {"pr": 8, "verdict": None, "force": True,
+                                   "full": True, "queued": pc.iso(T0)}}
+        self.write_state(state)
+        self.assertEqual([i["pr"] for i in pc.queue_items(
+            self.state_dir, None, T0)], [7])
+        # A forced rerun that isn't a suspect's full one is published.
+        state["reruns"][SHA_B].pop("full")
+        self.write_state(state)
+        self.assertEqual([i["pr"] for i in pc.queue_items(
+            self.state_dir, None, T0)], [8, 7])
+
     def test_published_when_changed_or_half_a_lease_old(self):
         self.waiting()
         refs = FakeRefs()
