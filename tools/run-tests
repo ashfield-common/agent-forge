@@ -24,8 +24,14 @@ tests' outcomes, and a different order failed them.
 What it prints: the failures and errors with their tracebacks as each
 comes in, then unittest's own summary (`Ran N tests in Xs`, `OK` or
 `FAILED (...)`). Exits 1 if any test failed or erred, or a module
-couldn't be imported, 0 otherwise. `-j 1` runs everything in this
+couldn't be imported, 5 if no test ran (as unittest does), 0
+otherwise. `-j 1` runs everything in this
 process, in discovery order.
+
+Since each child is forked from a process that has imported every
+test module, nothing may start a thread at import: a fork keeps only
+the thread that called it, and a lock another held stays locked in
+the child.
 
 Run it with the warning options the suite wants, as the Makefile does
 (`python3 -W error::ResourceWarning tools/run-tests`): forked workers
@@ -244,6 +250,10 @@ def main(argv=None):
         total = total._replace(errors=total.errors + 1)
     text, ok = summary(total, time.monotonic() - start)
     print(text, file=sys.stderr)
+    if ok and total.run == 0:
+        # As unittest does: a run that found nothing is no pass.
+        print("NO TESTS RAN", file=sys.stderr)
+        return 5
     return 0 if ok else 1
 
 

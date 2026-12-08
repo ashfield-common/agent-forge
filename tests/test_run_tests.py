@@ -225,3 +225,15 @@ class Isolation(unittest.TestCase):
         self.assertIn("Ran 2 tests in ", got.stderr)
         got = run(root, "-j", "1")
         self.assertEqual(got.returncode, 1, got.stderr)
+
+
+class Empty(unittest.TestCase):
+
+    def test_no_tests_is_exit_5_as_unittest_says(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(subprocess.run, ["rm", "-rf", root])
+        tree(root)
+        got = run(root, "-j", "2")
+        self.assertEqual(got.returncode, 5, got.stderr)
+        self.assertIn("Ran 0 tests", got.stderr)
+        self.assertIn("NO TESTS RAN", got.stderr)
