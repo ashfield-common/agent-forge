@@ -194,6 +194,34 @@ class LostWorker(unittest.TestCase):
         tree(root, plain=PLAIN, dies=EXITS)
         got = run(root, "-j", "2")
         self.assertEqual(got.returncode, 1, got.stderr)
-        self.assertIn("LOST: a worker died", got.stderr)
+        self.assertIn("LOST: a worker ended without a result", got.stderr)
         self.assertIn("suite.test_dies.Dies.test_exits", got.stderr)
         self.assertIn("FAILED (", got.stderr)
+
+
+LEAKS = '''
+import unittest
+
+SEEN = []
+
+class Leak(unittest.TestCase):
+    def test_a_leaves_something(self):
+        SEEN.append("a")
+    def test_b_sees_nothing(self):
+        self.assertEqual(SEEN, [])
+'''
+
+
+class Isolation(unittest.TestCase):
+
+    def test_no_unit_sees_what_another_left_in_a_module(self):
+        # Each unit runs in a child forked for it alone: in one process,
+        # test_b would fail after test_a.
+        root = tempfile.mkdtemp()
+        self.addCleanup(subprocess.run, ["rm", "-rf", root])
+        tree(root, leak=LEAKS)
+        got = run(root, "-j", "2")
+        self.assertEqual(got.returncode, 0, got.stderr)
+        self.assertIn("Ran 2 tests in ", got.stderr)
+        got = run(root, "-j", "1")
+        self.assertEqual(got.returncode, 1, got.stderr)
