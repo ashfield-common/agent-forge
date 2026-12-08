@@ -453,7 +453,10 @@ neither (`NOT-A-CHECK-HOST`, exit 2). Each runs the same cron line.
 **The home host publishes its queue.** After each posting tick, with
 `hosts` set, it writes the waiting heads of pull requests, in the
 order it would start them (none a slot runs, another host's claim
-holds, a default-branch head, a prediction or a held head), to
+holds, a default-branch head, a prediction, a held head, or a red
+suspect's full-tier rerun, which a helper would run on the quick tier
+under `checks.quick` and which only a full green releases: it runs in
+a full slot here; agent-forge #803), to
 `refs/forge/check/<home>` as `queue.json`: one commit with no parent,
 the ref moved with `force`. It writes when the list changes, and at
 least every half lease (`QUEUE-PUBLISHED`; `QUEUE-PENDING` when
