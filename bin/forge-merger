@@ -9991,10 +9991,12 @@ def red_hand_back(reason):
     is keyed to the head it was found red at, so once the head moves
     back to the approved commit only this hand-back is left to release
     it: seen on 2026-11-29 (#642), approved and green, and kept out
-    until it was approved again."""
+    until it was approved again. So is the hand-back of a head red on
+    its own run while nothing approved is green (agent-forge #807)."""
     return isinstance(reason, str) and (
         reason.startswith(head_context() + " is failure")
-        or reason.startswith(RED_SUSPECT_REASON.split("%s")[0]))
+        or reason.startswith(RED_SUSPECT_REASON.split("%s")[0])
+        or reason == OWN_RED_REASON % head_context())
 
 
 def clear_green_reruns(said, prs, check_state, out):
@@ -11887,6 +11889,9 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                                      said, live, check_state)
         record["decisions"].append(decision)
         if decision.get("result") == "done":
+            # When it was said, so that a green rerun of the same head
+            # after it releases it (clear_green_reruns), as for any red.
+            said[str(pr["number"])]["at"] = iso(when)
             out("OWN-RED #%d: red on its own at %s, and nothing approved is "
                 "green; handed back" % (pr["number"],
                                         pr["headRefOid"][:10]))

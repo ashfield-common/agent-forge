@@ -1809,14 +1809,36 @@ class Tick(Decide):
         self.assertEqual([(d["pr"], d["action"]) for d in record["decisions"]],
                          [(5, "WAIT")])
 
-    def own_red_tick(self, check_state, live=True, statuses=None):
-        m.configure(project(own_head_green=True))
+    def own_red_tick(self, check_state, live=True, statuses=None, **kw):
+        m.configure(project(own_head_green=True, **kw))
         self.addCleanup(m.configure, project())
         red = [status("failure")]
         return self.tick([self.item(), self.other_pr()], live=live,
                          check_state=check_state, extra=statuses or {
                              SLUG + "/commits/" + self.head: red,
                              SLUG + "/commits/" + self.approved: red})
+
+    def test_a_green_rerun_of_the_same_head_releases_it(self):
+        # As for any red hand-back (clear_green_reruns): a flake, or a
+        # suspect's rerun, green on the same head after the hand-back.
+        # Without `at` kept and the reason known, with update_once it
+        # was SKIPped until approved again.
+        self.own_red_tick(self.own_red(), update_once=True)
+        saved = m.load_json(os.path.join(self.state, "handed-back.json"), {})
+        self.assertEqual(saved["5"]["reason"],
+                         m.OWN_RED_REASON % "vm/build-and-test")
+        self.assertTrue(saved["5"]["at"])
+        green = {"results": {self.head: {
+            "ok": True, "rerun_of": ["test"], "tree": "t" * 40,
+            "finished": "2099-01-01T00:00:00Z"}}}
+        record, lines = self.own_red_tick(green, update_once=True,
+                                          statuses={})
+        self.assertTrue(any(l.startswith("HAND-BACK-CLEARED #5: ")
+                            for l in lines), lines)
+        self.assertNotIn("5", m.load_json(os.path.join(
+            self.state, "handed-back.json"), {}))
+        self.assertNotIn("SKIP", [d["action"] for d in record["decisions"]
+                                  if d["pr"] == 5])
 
     def own_red(self):
         return {"results": {self.head: {
