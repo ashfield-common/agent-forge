@@ -473,7 +473,14 @@ its `tree` is the head's in this object store (with `base`, the merge
 `merge_default` makes), the head fetched if missing: `RECORD #<pr>
 <sha> from <host>`, then the `VERDICT` line its run would have
 written here, ending ` host=<host>` (agent-forge #703), and the head
-leaves the queue. Otherwise
+leaves the queue. When POSTER's newest status in that context is a
+pending one, as labels.rerun's "queued again after a green" is, the
+final one is the run's before the rerun: the helper's own never came,
+and the record is taken unposted, for `repost` to post (agent-forge
+#809). An open head with a helper's posted record that labels.rerun
+ran again, taken before that, has its statuses read once
+(`unposted_reruns`, at most POST_BATCH a tick), and is posted again
+the same way, logged `UNPOSTED`. Otherwise
 `RECORD-REFUSED`, remembered per ref so it isn't asked again. A
 helper's running heads are marked `claimed` until the ref's commit
 date plus a lease, and kept as `helper_running`, which the Merger's
@@ -5348,6 +5355,18 @@ def prune_published(refs, open_prs, out=print):
                 % (pr, prefix, pr))
 
 
+def newest_on(statuses, context):
+    """The newest status in `context` among `statuses` (a commit's,
+    newest first) that POSTER's App posted, of any state, or None."""
+    login = POSTER_LOGIN.lower()
+    for got in statuses or ():
+        if isinstance(got, dict) and got.get("context") == context \
+                and ((got.get("creator") or {}).get("login") or "").lower() \
+                == login:
+            return got
+    return None
+
+
 def final_on(statuses, context):
     """The newest final status (success, failure or error) in `context`
     among `statuses` (a commit's, newest first) that POSTER's App
@@ -5430,13 +5449,15 @@ def merge_helpers(state_dir, refs, checkout, when, run=sh, out=print,
                     or sha in old_refused or sha in taken \
                     or before_rerun(record, reruns.get(sha)):
                 continue
-            why = judge_record(sha, record, host, refs, checkout, run)
+            why, posted = judge_record(sha, record, host, refs, checkout,
+                                       run)
             if why:
                 mine.add(sha)
                 log(state_dir, "RECORD-REFUSED #%s %s from %s: %s"
                     % (record.get("pr"), sha[:10], host, why), when, out)
             else:
-                taken[sha] = dict(record, posted=True, helper=host)
+                taken[sha] = dict(record, posted=posted, helper=host,
+                                  status_read=True)
         refused[host] = {"commit": commit, "running": heads,
                          "refused": sorted(
                              (old_refused | mine)
@@ -5485,6 +5506,59 @@ def merge_helpers(state_dir, refs, checkout, when, run=sh, out=print,
         log(state_dir, helper_verdict(sha, record, queued.get(sha)), when,
             out)
     return len(taken)
+
+
+def unposted_reruns(state_dir, refs, open_shas, when, out=print):
+    """agent-forge #809: a helper's record of a head labels.rerun queued
+    again was taken as posted when the poster's newest final status
+    agreed with it, though that was the run before the rerun's, and the
+    newest status in its context was still the pending "queued again".
+    Each open head with such a record, up to POST_BATCH a tick, has its
+    statuses read once: when the newest of the poster's in the record's
+    context isn't final, the record is marked unposted, for `repost`,
+    and logged `UNPOSTED`; otherwise marked `status_read`, and it isn't
+    read again (nor is a record merge_helpers judged so).
+    Statuses that can't be read are tried again next tick. Returns the
+    heads marked unposted."""
+    with state_lock(state_dir):
+        state = load(state_dir)
+    reruns = state.get("reruns") or {}
+    todo = sorted(
+        (r.get("finished") or "", sha)
+        for sha, r in state["results"].items()
+        if sha in open_shas and sha in reruns and r.get("helper")
+        and r.get("posted") is True and not r.get("status_read"))
+    found = {}
+    for _, sha in todo[:POST_BATCH]:
+        record = state["results"][sha]
+        statuses = refs.statuses(sha)
+        if statuses is None:
+            continue
+        newest = newest_on(statuses, record_context(record))
+        found[sha] = newest is None \
+            or newest.get("state") not in claiming.FINAL_STATES
+    if not found:
+        return []
+    marked = []
+    with state_lock(state_dir):
+        state = load(state_dir)
+        for sha, unposted in found.items():
+            record = state["results"].get(sha)
+            if not isinstance(record, dict) or record.get("posted") is not True:
+                continue
+            if unposted:
+                record["posted"] = False
+                marked.append(sha)
+            else:
+                record["status_read"] = True
+        save(state_dir, state)
+    for sha in marked:
+        record = state["results"][sha]
+        log(state_dir, "UNPOSTED #%s %s: %s's %s verdict, after a rerun, "
+            "never reached GitHub; posted from here" % (
+                record.get("pr"), sha[:10], record.get("helper"),
+                verdict_word(record)), when, out)
+    return marked
 
 
 def before_rerun(record, rerun):
@@ -5537,15 +5611,38 @@ def helper_verdict(sha, record, queued):
 
 
 def judge_record(sha, record, host, refs, checkout, run=sh):
-    """Why a helper's record of head sha can't be taken, or "" when it
-    can (`merge_helpers`)."""
+    """(why, posted): why a helper's record of head sha can't be taken,
+    or "" when it can (`merge_helpers`), and whether its verdict is
+    what GitHub shows. A final status that agrees with the record lets
+    it be taken, but when POSTER has since posted a pending one in that
+    context (labels.rerun's "queued again"), the final status is an
+    older run's, the helper's own never came, and the record is taken
+    unposted, for `repost` to post (agent-forge #809)."""
+    statuses = refs.statuses(sha) \
+        if record.get("host") == host and isinstance(record.get("ok"), bool) \
+        else None
+    why = _judge_record(sha, record, host, statuses, checkout, run)
+    if why:
+        return why, False
+    newest = newest_on(statuses, record_context(record))
+    return "", newest is not None \
+        and newest.get("state") in claiming.FINAL_STATES
+
+
+def record_context(record):
+    """The context a helper's record's verdict is posted in."""
+    return QUICK_CONTEXT if record.get("tier") == "quick" \
+        and QUICK_CONTEXT else STATUS_CONTEXT
+
+
+def _judge_record(sha, record, host, statuses, checkout, run=sh):
+    """Why a helper's record of head sha can't be taken, or "", given
+    `statuses`, the head's (None when they couldn't be read)."""
     if record.get("host") != host:
         return "it says it is from %r" % record.get("host")
     if not isinstance(record.get("ok"), bool):
         return "it has no verdict"
-    context = QUICK_CONTEXT if record.get("tier") == "quick" \
-        and QUICK_CONTEXT else STATUS_CONTEXT
-    statuses = refs.statuses(sha)
+    context = record_context(record)
     if statuses is None:
         return "its statuses can't be read"
     final = final_on(statuses, context)
@@ -7830,6 +7927,7 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
     if refs is not None and checkout and (HELPERS or {}).get("hosts"):
         # designs/0066: the helpers' verdicts and running heads.
         merge_helpers(state_dir, refs, checkout, when, run, out, busy)
+        unposted_reruns(state_dir, refs, {h[1] for h in heads}, when, out)
     seen = load(state_dir)
     # agent-forge #623: when this container started, read outside the lock.
     boot = (BOOTED or container_started)()

@@ -273,6 +273,97 @@ class MergeHelpers(StateCase):
         self.assertIn(SHA_A, self.state()["results"])
 
 
+class RerunPosted(StateCase):
+    """agent-forge #809: a helper's green on a head labels.rerun ran
+    again after a green was taken as posted, since the poster's newest
+    final status (the run before the rerun's) agreed with it, while the
+    newest status was the pending "queued again after a green"."""
+
+    QUEUED = "queued again after a green"
+
+    def setUp(self):
+        super().setUp()
+        configure(hosts={"build-2": {}})
+        self.addCleanup(reset)
+
+    def rerun_state(self, **result):
+        before = record(finished=pc.iso(T0 - datetime.timedelta(hours=1)))
+        state = {"reruns": {SHA_A: {
+            "pr": 7, "verdict": before, "force": True,
+            "queued": pc.iso(T0 - datetime.timedelta(minutes=5))}}}
+        if result:
+            state["results"] = {SHA_A: dict(record(), **result)}
+        else:
+            state["waiting"] = {SHA_A: {"pr": 7, "since": pc.iso(T0)}}
+        self.write_state(state)
+
+    def test_behind_a_newer_pending_it_is_taken_unposted(self):
+        self.rerun_state()
+        refs = FakeRefs({SHA_A: record(seconds=30)}, statuses={SHA_A: [
+            final("pending", self.QUEUED), final("success")]})
+        self.assertEqual(pc.merge_helpers(
+            self.state_dir, refs, "/repo", T0, git_tree(),
+            self.lines.append), 1)
+        got = self.state()["results"][SHA_A]
+        self.assertIs(got["posted"], False)
+        self.assertIs(got["status_read"], True)
+        # repost posts it, as any verdict that never reached GitHub.
+        posts = []
+        state = self.state()
+        pc.repost(state, [(7, SHA_A)], lambda *a, **k: posts.append(a)
+                  or True, self.lines.append)
+        self.assertEqual([p[:2] for p in posts], [(SHA_A, "success")])
+        self.assertIs(state["results"][SHA_A]["posted"], True)
+
+    def test_with_the_helpers_own_final_newest_it_is_posted(self):
+        self.rerun_state()
+        refs = FakeRefs({SHA_A: record()}, statuses={SHA_A: [
+            final("success"), final("pending", self.QUEUED),
+            final("success")]})
+        pc.merge_helpers(self.state_dir, refs, "/repo", T0, git_tree(),
+                         self.lines.append)
+        self.assertIs(self.state()["results"][SHA_A]["posted"], True)
+
+    def test_a_head_already_stuck_is_found_and_posted_again(self):
+        self.rerun_state(helper="build-2", posted=True)
+        refs = FakeRefs(statuses={SHA_A: [
+            final("pending", self.QUEUED), final("success")]})
+        self.assertEqual(pc.unposted_reruns(
+            self.state_dir, refs, {SHA_A}, T0, self.lines.append), [SHA_A])
+        self.assertIs(self.state()["results"][SHA_A]["posted"], False)
+        self.assertIn("UNPOSTED #7 aaaaaaaaaa: build-2's green verdict",
+                      self.lines[-1])
+
+    def test_one_whose_status_is_final_is_read_once(self):
+        self.rerun_state(helper="build-2", posted=True)
+        refs = FakeRefs(statuses={SHA_A: [final("success")]})
+        self.assertEqual(pc.unposted_reruns(
+            self.state_dir, refs, {SHA_A}, T0, self.lines.append), [])
+        got = self.state()["results"][SHA_A]
+        self.assertIs(got["posted"], True)
+        self.assertIs(got["status_read"], True)
+        refs.statuses_ = {SHA_A: [final("pending", self.QUEUED)]}
+        self.assertEqual(pc.unposted_reruns(
+            self.state_dir, refs, {SHA_A}, T0, self.lines.append), [])
+
+    def test_left_alone_closed_unread_or_not_a_helpers(self):
+        stuck = [final("pending", self.QUEUED), final("success")]
+        for result, open_shas, statuses in (
+                ({"helper": "build-2", "posted": True}, set(), stuck),
+                ({"helper": "build-2", "posted": True}, {SHA_A}, None),
+                ({"posted": True}, {SHA_A}, stuck)):
+            with self.subTest(result=result, open=open_shas):
+                self.rerun_state(**result)
+                refs = FakeRefs()
+                refs.statuses = lambda sha, s=statuses: s
+                self.assertEqual(pc.unposted_reruns(
+                    self.state_dir, refs, open_shas, T0,
+                    self.lines.append), [])
+                got = self.state()["results"][SHA_A]
+                self.assertIs(got["posted"], True)
+                self.assertNotIn("status_read", got)
+
+
 class ExpectedTree(unittest.TestCase):
 
     def tearDown(self):

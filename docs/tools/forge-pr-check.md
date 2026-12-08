@@ -491,7 +491,13 @@ have written it here, ending ` host=<helper>` (agent-forge #703), so
 from when the head began to wait here to the helper's start, `ran=`
 the helper's run time, and a conflict's line is a conflict's. The
 taken record keeps `helper`, the host's name, which `forge-stats`
-splits the CPU time by.
+splits the CPU time by. When the poster's newest status in that
+context is a pending one, as the rerun label's "queued again after a
+green" is, the agreeing final status is the run's from before the
+rerun: the helper's own never reached GitHub, so the record is taken
+as unposted and posted from here, like any verdict GitHub didn't take
+(agent-forge #809). Open heads taken that way before this fix are
+found once each, at most 10 a tick, logged `UNPOSTED`, and posted.
 Otherwise it is `RECORD-REFUSED`, with why, and not asked about again.
 A helper's running heads are marked `claimed` here until their lease
 lapses, from the ref's commit date, and kept as `helper_running` in
