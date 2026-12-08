@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""Run the test suite in parallel: `make test` (agent-forge #804).
+
+    run-tests [-j N] [-t TOP] [START_DIR]
+
+Finds the tests the way `python3 -m unittest discover -s tests -t .`
+does (START_DIR `tests` and TOP this checkout by default), then runs them in N worker processes (default `$CHECK_CPUS`, the
+share of the CPUs the build check gives a step, else every CPU this
+process may run on). The unit of work is one test, so the suite takes
+about as long as its slowest test or its total over N, whichever is
+longer: a module of slow tests (the Merger's simulations) no longer
+sets the time alone.
+
+A test whose class has its own `setUpClass` or `tearDownClass` runs
+with the rest of its class, and one in a module with `setUpModule` or
+`tearDownModule` with the rest of its module, so each fixture is set
+up once, as unittest does. The workers are forked from this process
+once it has imported every test module, so nothing is imported twice,
+and each worker runs test after test as the single process did.
+
+What it prints: the failures and errors with their tracebacks as each
+comes in, then unittest's own summary (`Ran N tests in Xs`, `OK` or
+`FAILED (...)`). Exits 1 if any test failed or erred, or a module
+couldn't be imported, 0 otherwise. `-j 1` runs everything in this
+process, in discovery order.
+
+Run it with the warning options the suite wants, as the Makefile does
+(`python3 -W error::ResourceWarning tools/run-tests`): forked workers
+keep this process's warning filters.
+"""
+import argparse
+import collections
+import concurrent.futures
+import io
+import multiprocessing
+import os
+import sys
+import time
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+# The tests by id, set before the workers fork, so they find their own.
+TESTS = {}
+
+Outcome = collections.namedtuple(
+    "Outcome", "run failures errors skipped expected unexpected seconds")
+
+
+def flatten(suite):
+    """Every test case in `suite`, in order (an import failure comes as
+    a test case of unittest's own, and is kept as one)."""
+    for t in suite:
+        if isinstance(t, unittest.TestSuite):
+            yield from flatten(t)
+        else:
+            yield t
+
+
+def own(cls, name):
+    """Whether `cls` (or a class between it and TestCase) defines the
+    class method `name` itself."""
+    for klass in cls.__mro__:
+        if klass is unittest.TestCase:
+            return False
+        if name in vars(klass):
+            return True
+    return False
+
+
+def unit_of(test):
+    """The key of the unit `test` runs in: its module's name when the
+    module has a fixture, its class's when the class has, else its id."""
+    cls = type(test)
+    module = sys.modules.get(cls.__module__)
+    if module is not None and (hasattr(module, "setUpModule")
+                               or hasattr(module, "tearDownModule")):
+        return cls.__module__
+    if own(cls, "setUpClass") or own(cls, "tearDownClass"):
+        return "%s.%s" % (cls.__module__, cls.__qualname__)
+    return test.id()
+
+
+def units(tests):
+    """`tests` grouped into units, in discovery order: [[test id]]."""
+    got = {}
+    for t in tests:
+        got.setdefault(unit_of(t), []).append(t.id())
+    return list(got.values())
+
+
+def run_unit(ids):
+    """Runs the tests `ids` in this process: (Outcome, report), report
+    the failures' text as unittest prints it."""
+    stream = io.StringIO()
+    runner = unittest.TextTestRunner(stream=stream, verbosity=0)
+    start = time.monotonic()
+    result = runner.run(unittest.TestSuite(TESTS[i] for i in ids))
+    seconds = time.monotonic() - start
+    report = []
+    for flavour, errors in (
+            ("ERROR", result.errors), ("FAIL", result.failures),
+            ("UNEXPECTED SUCCESS",
+             [(t, "") for t in result.unexpectedSuccesses])):
+        for test, err in errors:
+            report += ["=" * 70, "%s: %s" % (
+                flavour, result.getDescription(test)), "-" * 70, err]
+    return Outcome(result.testsRun, len(result.failures),
+                   len(result.errors), len(result.skipped),
+                   len(result.expectedFailures),
+                   len(result.unexpectedSuccesses), seconds), \
+        "".join(line + "\n" for line in report)
+
+
+def gather(futures, lost):
+    """The results of `futures` ({future: [test id]}) as they come in.
+    When a worker dies, the pool is broken: the ids of every test with
+    no result go to `lost`, and gathering stops."""
+    for done in concurrent.futures.as_completed(futures):
+        try:
+            yield done.result()
+        except concurrent.futures.process.BrokenProcessPool:
+            for future, ids in futures.items():
+                if not future.done() or future.exception() is not None:
+                    lost.extend(ids)
+            return
+
+
+def jobs_default():
+    """$CHECK_CPUS, else the CPUs this process may run on."""
+    try:
+        return max(1, int(os.environ["CHECK_CPUS"]))
+    except (KeyError, ValueError):
+        pass
+    try:
+        return max(1, len(os.sched_getaffinity(0)))
+    except AttributeError:
+        return os.cpu_count() or 1
+
+
+def summary(total, seconds):
+    """unittest's closing lines for the totals `total` (an Outcome)."""
+    lines = ["-" * 70, "Ran %d test%s in %.3fs" % (
+        total.run, "" if total.run == 1 else "s", seconds), ""]
+    bad = total.failures or total.errors or total.unexpected
+    parts = []
+    for name, n in (("failures", total.failures), ("errors", total.errors),
+                    ("skipped", total.skipped),
+                    ("expected failures", total.expected),
+                    ("unexpected successes", total.unexpected)):
+        if n:
+            parts.append("%s=%d" % (name, n))
+    word = "FAILED" if bad else "OK"
+    lines.append(word + (" (%s)" % ", ".join(parts) if parts else ""))
+    return "\n".join(lines), not bad
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("-j", "--jobs", type=int, default=None,
+                        help="worker processes (default $CHECK_CPUS, "
+                             "else every CPU)")
+    parser.add_argument("-t", "--top", default=ROOT,
+                        help="the top-level directory (default this "
+                             "checkout)")
+    parser.add_argument("start", nargs="?", default="tests",
+                        help="where to discover tests, from TOP "
+                             "(default tests)")
+    args = parser.parse_args(argv)
+    top = os.path.abspath(args.top)
+    os.chdir(top)
+    if top not in sys.path:
+        sys.path.insert(0, top)
+    start = time.monotonic()
+    tests = list(flatten(unittest.defaultTestLoader.discover(
+        args.start, top_level_dir=top)))
+    for t in tests:
+        TESTS[t.id()] = t
+    work = units(tests)
+    jobs = min(args.jobs or jobs_default(), max(1, len(work)))
+    sys.stdout.flush()
+    sys.stderr.flush()
+    total = Outcome(0, 0, 0, 0, 0, 0, 0.0)
+    lost = []
+    if jobs == 1:
+        results = map(run_unit, work)
+        pool = None
+    else:
+        pool = concurrent.futures.ProcessPoolExecutor(
+            jobs, mp_context=multiprocessing.get_context("fork"))
+        futures = {pool.submit(run_unit, ids): ids for ids in work}
+        results = gather(futures, lost)
+    try:
+        for outcome, report in results:
+            total = Outcome(*(a + b for a, b in zip(total, outcome)))
+            if report:
+                sys.stderr.write(report)
+                sys.stderr.flush()
+    finally:
+        if pool is not None:
+            pool.shutdown(cancel_futures=True)
+    if lost:
+        sys.stderr.write("=" * 70 + "\nLOST: a worker died (a test that "
+                         "exits or is killed?), and with it the results "
+                         "of %d test%s, among them:\n  %s\n" % (
+                             len(lost), "" if len(lost) == 1 else "s",
+                             "\n  ".join(lost[:20])))
+        total = total._replace(errors=total.errors + 1)
+    text, ok = summary(total, time.monotonic() - start)
+    print(text, file=sys.stderr)
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
