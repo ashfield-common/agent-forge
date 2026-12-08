@@ -1155,6 +1155,10 @@ class Fetch(unittest.TestCase):
 class StateCase(unittest.TestCase):
 
     def setUp(self):
+        # The rules module is shared: another test module's import may
+        # have configured it with a Merger other than r's, whose
+        # NIGHTLY_FIXES these tests don't set (agent-forge #804).
+        r.configure(config.Project(example(), None))
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.dir = os.path.join(tmp.name, "router")
