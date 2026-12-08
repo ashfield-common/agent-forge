@@ -1652,6 +1652,16 @@ TRAIN_STEPS_NOTE = (" The head's quick check (%s) doesn't run %s (tier "
 APPROVAL = "reviewer"
 GREEN_WAIT_REASON = ("%s is %s on %s, and no approved commit is green; "
                      "waits for the build check to pass")
+# agent-forge #807: held by GREEN_WAIT_REASON with the build check's own
+# run of the head itself red (`head_red`), which no wait turns green: handed
+# back, once per approval and head, and held with this reason instead.
+OWN_RED_REASON = "%s is red on its own head, and no approved commit is green"
+OWN_RED_DETAIL = ("The build check's own run of %s was red%s. Nothing "
+                  "approved is green, and a red head doesn't turn green "
+                  "by waiting: push a fix (or merge %s, if it was red "
+                  "because %s has moved on), and it is checked again.")
+OWN_RED_HELD = ("%s is red on its own head %s, and no approved commit is "
+                "green; handed back, and waits for a new push")
 # How far back through merges of the default branch an instance's
 # verdict on an earlier head of the pull request still counts.
 GATE_DEPTH = 20
@@ -4803,6 +4813,26 @@ def relay_sender(project, environ, opener=None):
             problems.append(why)
         return "; ".join(problems)
     return send
+
+
+def own_red_hand_back(pr, approval, github, said, live, check_state=None):
+    """agent-forge #807: the hand-back to its author of an approved pull
+    request held because no approved commit is green, whose head's own
+    run is red (`head_red`): told once per approval and head (`said`),
+    with the failed steps where the run names them. Without it, it was
+    held under GREEN_WAIT_REASON, as a pending check is, though nothing
+    would turn it green, and only the Merger's log said so (one waited
+    17 hours, holding a code owner's approval)."""
+    head = pr["headRefOid"]
+    result = (((check_state or {}).get("results") or {}).get(head)) or {}
+    failed = [str(step) for step in result.get("failed") or ()]
+    detail = OWN_RED_DETAIL % (
+        head[:10], " (%s)" % ", ".join(failed) if failed else "", MAIN,
+        MAIN) + red_steps_note(check_state, head, result.get("tree"))
+    decision = conflict_hand_back(pr, approval, github, said, live,
+                                  OWN_RED_REASON % head_context(), detail)
+    decision["own_red"] = True
+    return decision
 
 
 def conflict_hand_back(pr, approval, github, said, live,
@@ -11571,6 +11601,7 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
     # merge.test_ahead.own_green_to_board false: held only for their own
     # green, they may still board a train when one is cut.
     unproven = []
+    own_reds = []
     if OWN_HEAD_GREEN:
         # merge.test_ahead.layers_need_own_green false: a layer that
         # boarded a train is tested by its top, and stays a candidate
@@ -11586,6 +11617,12 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
             why = own_green_wait(pr, approvals[pr["number"]], github, greens,
                                  repo, main_tip, run,
                                  aboard.get(pr["number"]))
+            if why and head_red(check_state, pr):
+                # agent-forge #807: red on the head itself, not pending:
+                # handed back below. A red only on a commit the head
+                # brought up to date waits for the head's own run.
+                own_reds.append(pr)
+                why = OWN_RED_HELD % (head_context(), pr["headRefOid"][:10])
             if why:
                 held[str(pr["number"])] = why
                 candidates.remove(pr)
@@ -11845,6 +11882,16 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
               "elevated": sorted(pr["number"] for pr in prs
                                  if urgent(pr) and not labelled_urgent(pr))}
     record["decisions"].extend(rerun_backs)
+    for pr in own_reds:
+        decision = own_red_hand_back(pr, approvals[pr["number"]], github,
+                                     said, live, check_state)
+        record["decisions"].append(decision)
+        if decision.get("result") == "done":
+            out("OWN-RED #%d: red on its own at %s, and nothing approved is "
+                "green; handed back" % (pr["number"],
+                                        pr["headRefOid"][:10]))
+    if live and own_reds:
+        save_json(said_path, said)
     probe, gated_files = None, {}
     if TRAIN_GATED and TEST_AHEAD:
         # designs/0057 §6: an instance's red on the first train's top.

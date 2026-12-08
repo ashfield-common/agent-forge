@@ -1809,6 +1809,68 @@ class Tick(Decide):
         self.assertEqual([(d["pr"], d["action"]) for d in record["decisions"]],
                          [(5, "WAIT")])
 
+    def own_red_tick(self, check_state, live=True, statuses=None):
+        m.configure(project(own_head_green=True))
+        self.addCleanup(m.configure, project())
+        red = [status("failure")]
+        return self.tick([self.item(), self.other_pr()], live=live,
+                         check_state=check_state, extra=statuses or {
+                             SLUG + "/commits/" + self.head: red,
+                             SLUG + "/commits/" + self.approved: red})
+
+    def own_red(self):
+        return {"results": {self.head: {
+            "ok": False, "failed": ["test"], "tree": "t" * 40,
+            "finished": "2026-10-07T11:00:00Z"}}}
+
+    def test_a_head_red_on_its_own_is_handed_back_once(self):
+        # agent-forge #807: held as if pending, it waited silently.
+        record, lines = self.own_red_tick(self.own_red())
+        self.assertEqual(record["held"]["5"], m.OWN_RED_HELD % (
+            "vm/build-and-test", self.head[:10]))
+        backs = [d for d in record["decisions"] if d["pr"] == 5]
+        self.assertEqual([(d["action"], d["to"], d["reason"], d["result"])
+                          for d in backs],
+                         [("HAND-BACK", "author", m.OWN_RED_REASON
+                           % "vm/build-and-test", "done")])
+        self.assertTrue(backs[0]["own_red"])
+        [body] = [w[2]["body"] for w in self.github.writes
+                  if w[1].endswith("/issues/5/comments")]
+        self.assertIn("own run of %s was red (test)" % self.head[:10], body)
+        self.assertTrue(any(l.startswith("OWN-RED #5: ") for l in lines),
+                        lines)
+        # #6 is decided as before.
+        self.assertIn((6, "MERGE"), [(d["pr"], d["action"])
+                                     for d in record["decisions"]])
+        # Told once for this approval and head.
+        record, _ = self.own_red_tick(self.own_red())
+        self.assertEqual([d.get("result") for d in record["decisions"]
+                          if d["pr"] == 5], ["already said"])
+        self.assertFalse([w for w in self.github.writes
+                          if w[1].endswith("/issues/5/comments")])
+
+    def test_pending_or_no_run_of_its_own_is_not_handed_back(self):
+        for check_state in ({}, {"results": {self.head: {
+                "ok": False, "covered": True, "failed": ["test"]}}}, {
+                "results": {self.head: {"ok": False, "failed": [],
+                                        "conflicts": ["f.txt"]}}}):
+            with self.subTest(check_state=check_state):
+                record, _ = self.own_red_tick(check_state)
+                self.assertTrue(record["held"]["5"].endswith(
+                    "waits for the build check to pass"))
+                self.assertNotIn(5, [d["pr"] for d in record["decisions"]])
+
+    def test_not_while_the_default_branch_is_red(self):
+        state = dict(self.own_red(), main_red={"issue": 99})
+        record, _ = self.own_red_tick(state)
+        self.assertNotIn(5, [d["pr"] for d in record["decisions"]])
+
+    def test_a_dry_run_says_what_it_would_hand_back(self):
+        record, _ = self.own_red_tick(self.own_red(), live=False)
+        [back] = [d for d in record["decisions"] if d["pr"] == 5]
+        self.assertEqual(back["action"], "HAND-BACK")
+        self.assertNotIn("result", back)
+
     def other_pr(self, number=6):
         """An approved pull request on its own branch, clean against
         main, opened after #5."""
@@ -5025,8 +5087,13 @@ class TickAhead(RepoCase):
                                   prs[1]["headRefOid"]: {
                                       "ok": False, "failed": ["test"]}}})
         self.assertEqual(record["trains"], [[5]])
-        self.assertEqual(record["train_waits"],
-                         {"6": "its own head is red"})
+        # agent-forge #807: red on its own head, nothing approved green:
+        # handed back, rather than left waiting silently off the train.
+        self.assertEqual([(d["action"], d["reason"]) for d in
+                          record["decisions"] if d["pr"] == 6],
+                         [("HAND-BACK", m.OWN_RED_REASON
+                           % "vm/build-and-test")])
+        self.assertNotIn("6", record.get("train_waits") or {})
 
     def test_one_red_before_the_merger_updated_it_does_not_board(self):
         # agent-forge #502: a head red on its own whose author's commit

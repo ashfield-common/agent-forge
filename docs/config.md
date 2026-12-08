@@ -1183,6 +1183,16 @@ before it has run, so agents can push without running the whole
 check locally. On by default; `false` judges eligibility by the
 approval alone, as before.
 
+A pull request held so whose head's own run is red (the build check's
+verdict on it, not a batch's cover, nor a red from a conflict with the
+default branch; not while the default branch is red, nor for an urgent
+one) can't turn green by waiting, so it is handed back to its author,
+once per approval and head, with the failed steps: push a fix, or
+merge the default branch if it was red because that moved on. Its
+`held` reason says it is red and handed back, and the tick logs
+`OWN-RED #<pr>` (agent-forge #807). Before, it was held as a pending
+check is, and only the Merger's log said so.
+
 ### `merge.ci_never_started`
 
 Minutes. When no run of `ci_workflow` is listed for a head, the Merger

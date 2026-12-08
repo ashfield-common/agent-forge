@@ -164,7 +164,9 @@ A pull request is a candidate when all of these hold:
 
 An approved pull request that fails one of these is **held**: the
 tick's record lists it under `held` with the reason, and the queue
-moves past it. A hold posts nothing, except where noted.
+moves past it. A hold posts nothing, except where noted: one held by
+`own_head_green` whose head's own run is red is handed back to its
+author, once per approval and head (agent-forge #807).
 
 ### The order of the queue
 
