@@ -86,6 +86,22 @@ class FromComments(Case):
         self.assertEqual(rules.issue_blocker_state(item), ({7, 8}, T1))
         self.assertTrue(rules.blocked(item))
 
+    def test_a_line_with_a_note_after_the_number_blocks(self):
+        item = issue([note(LEADDEV, T1, "Blocked-by: #7 (the settings PR)")],
+                     blocked_by={7: OPEN})
+        self.assertEqual(rules.issue_blocker_state(item), ({7}, T1))
+        self.assertTrue(rules.blocked(item))
+
+    def test_a_noted_line_may_name_several(self):
+        item = issue([note(LEADDEV, T1, "Blocked-by: #7, #8 - both PRs")],
+                     blocked_by={7: OPEN, 8: OPEN})
+        self.assertEqual(rules.blockers_of(item), {7, 8})
+
+    def test_a_longer_number_is_not_read_short(self):
+        item = issue([note(LEADDEV, T1, "Blocked-by: #78x")],
+                     blocked_by={7: OPEN})
+        self.assertEqual(rules.blockers_of(item), set())
+
     def test_the_owners_comment_blocks(self):
         item = issue([note(OWNER, T1, "Blocked-by: #7")], blocked_by={7: OPEN})
         self.assertEqual(rules.blockers_of(item), {7})
