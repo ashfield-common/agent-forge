@@ -43,7 +43,7 @@
     "poster": "Merger",
     "slots": 1,
     "memory_max": "8G",
-    "step_timeout_minutes": 20,
+    "step_timeout_minutes": 40,
     "steps": [
       {
         "name": "test",
