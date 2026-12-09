@@ -141,9 +141,13 @@ faulted the rerun too. The sessions of the crates the tail names as
 failing (`could not compile `<crate>``) are moved, not removed, to
 `cache-fault/<time>-<sha>-<slot>/` in the state directory, so that a
 faulty cache can be compared with a good one later; the newest three
-are kept. The head then runs again at once in the same slot. That
-isn't `labels.rerun`'s rerun, nor a host fault. If it matches again,
-the red stands.
+are kept. With `checks.cache_fault_keep` (agent-forge #814), an entry
+whose `text` is all in the tail moves every session in the
+`incremental` directories its `paths` name there too, with those
+crates' fingerprints beside them: a fault that names no crate, such as
+a miscompile the tests find, can then be reproduced. The head then
+runs again at once in the same slot. That isn't `labels.rerun`'s
+rerun, nor a host fault. If it matches again, the red stands.
 
 **A crash in a crate the tree doesn't change is a stale cache too**
 (`checks.cache_fault_crash`, agent-forge #688). A failed step whose
@@ -1698,7 +1702,7 @@ def configure(project, instance=None):
     global MAIN_NEWEST, MAIN_PATHS
     global RED_COMMENT, RERUN_LABEL, HOST_FAULT_EXTRA, STEP_ALERT
     global OTHER_CONTEXTS
-    global CACHE_FAULT_TEXT, CACHE_FAULT_CRASH
+    global CACHE_FAULT_TEXT, CACHE_FAULT_CRASH, CACHE_FAULT_KEEP_PATHS
     global DROP_NAMES, DROP_PREFIXES, KEEP_IGNORED, QUIET_DIR, INSTANCE
     global PULL_REQUESTS, HOST_LOCK, APPROVED_FIRST, REVIEWER_LOGINS, ORDER
     global OWNER_LOGINS
@@ -1842,6 +1846,10 @@ def configure(project, instance=None):
         if instance is not None and checks.get("lock") else None
     CACHE_FAULT_TEXT = tuple(tuple(entry) for entry
                              in checks.get("cache_fault_text", ()))
+    CACHE_FAULT_KEEP_PATHS = tuple(
+        (tuple(entry.get("text") or ()), tuple(entry.get("paths") or ()))
+        for entry in checks.get("cache_fault_keep", ())
+        if isinstance(entry, dict))
     crash = checks.get("cache_fault_crash")
     CACHE_FAULT_CRASH = {
         "signals": tuple(crash.get("signals") or ()),
@@ -7590,14 +7598,24 @@ def tree_changes(wt, sha, run=sh, since=None):
     return [line for line in (got.stdout or "").splitlines() if line]
 
 
-def quarantine_sessions(state_dir, slot, crates, label, when):
+def quarantine_sessions(state_dir, slot, crates, label, when, paths=(),
+                        kept=None):
     """Move the slot's incremental sessions of `crates` to
     <state_dir>/cache-fault/<when>-<label>/, so that a faulty cache can
     be compared with a good one later, and return that directory and
-    how many sessions moved (None and 0 when none did). A move is a rename: a session that can't
-    be renamed there (another filesystem) stays, for clear_incremental.
-    Only the newest CACHE_FAULT_KEEP quarantines are kept."""
-    if not crates:
+    how many sessions moved (None and 0 when none did). A move is a
+    rename: a session that can't be renamed there (another filesystem)
+    stays, for clear_incremental. Only the newest CACHE_FAULT_KEEP
+    quarantines are kept.
+
+    `paths` (checks.cache_fault_keep, agent-forge #814) are globs, each
+    relative to a cache of the slot's, naming `incremental` directories
+    whose every session moves too, whatever its crate, with that
+    crate's `.fingerprint` directories beside it (in the same profile),
+    so a fault that names no crate, such as a miscompile found only
+    when the tests run, can be reproduced. The crates whose sessions
+    moved are added to `kept`, when given."""
+    if not crates and not paths:
         return None, 0
     roots = slot_cache_roots(state_dir, slot)
     base = os.path.join(state_dir, "cache-fault")
@@ -7606,12 +7624,17 @@ def quarantine_sessions(state_dir, slot, crates, label, when):
     moved = 0
     for path in incremental_sessions(roots):
         real = os.path.realpath(path)
-        if not any(real.startswith(root + os.sep) for root in roots) \
-                or unit_crate(os.path.basename(real)) not in crates:
+        if not any(real.startswith(root + os.sep) for root in roots):
             continue
         # The profile keeps sessions of one crate from two profiles
         # apart: <dest>/<profile path in the cache>/<session>.
         root = next(r for r in roots if real.startswith(r + os.sep))
+        crate = unit_crate(os.path.basename(real))
+        where = os.path.relpath(os.path.dirname(real), root)
+        whole = any(fnmatch.fnmatchcase(where, glob.strip("/"))
+                    for glob in paths)
+        if crate not in (crates or ()) and not whole:
+            continue
         target = os.path.join(dest, os.path.basename(root),
                               os.path.relpath(real, root))
         try:
@@ -7620,6 +7643,10 @@ def quarantine_sessions(state_dir, slot, crates, label, when):
         except OSError:
             continue
         moved += 1
+        if kept is not None:
+            kept.add(crate)
+        if whole:
+            moved_fingerprints(root, os.path.dirname(real), crate, dest)
     try:
         kept = sorted(d for d in os.listdir(base)
                       if os.path.isdir(os.path.join(base, d))
@@ -7632,6 +7659,49 @@ def quarantine_sessions(state_dir, slot, crates, label, when):
         shutil.rmtree(dest, ignore_errors=True)
         return None, 0
     return dest, moved
+
+
+def moved_fingerprints(root, incremental, crate, dest):
+    """Move the `.fingerprint/<crate>-<hash>` directories beside the
+    `incremental` directory `incremental` (in its profile, under the
+    cache `root`) into `dest`, as quarantine_sessions moves sessions.
+    Only what resolves inside `root` moves."""
+    prints = os.path.join(os.path.dirname(incremental), ".fingerprint")
+    try:
+        names = os.listdir(prints)
+    except OSError:
+        return
+    for name in names:
+        path = os.path.join(prints, name)
+        if os.path.islink(path) or not os.path.isdir(path) \
+                or unit_crate(name) != crate:
+            continue
+        real = os.path.realpath(path)
+        if not real.startswith(root + os.sep):
+            continue
+        target = os.path.join(dest, os.path.basename(root),
+                              os.path.relpath(real, root))
+        try:
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            os.rename(real, target)
+        except OSError:
+            continue
+
+
+# checks.cache_fault_keep (agent-forge #814): ((texts, paths)): when the
+# cache fault's failed step's tail holds every string of `texts`, the
+# sessions in the `incremental` directories `paths` names are kept.
+CACHE_FAULT_KEEP_PATHS = ()
+
+
+def keep_paths(tail):
+    """The globs of checks.cache_fault_keep whose texts are all in
+    `tail`, in order, without repeats."""
+    found = []
+    for texts, paths in CACHE_FAULT_KEEP_PATHS:
+        if all(text in tail for text in texts):
+            found += [p for p in paths if p not in found]
+    return tuple(found)
 
 
 def clear_fingerprints(state_dir, slot, crates):
@@ -11562,16 +11632,23 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
             # No verdict: the slot's incremental state goes while its
             # lock is held, and the head runs again now, in this slot.
             # Not labels.rerun's rerun, and not a host fault.
-            failing = crashed[2] if crashed else faulting_crates(next(
-                (r["tail"] for r in results if r["name"] == stale[0]), ""))
+            fault_tail = next((r["tail"] for r in results
+                               if r["name"] == stale[0]), "")
+            failing = crashed[2] if crashed else faulting_crates(fault_tail)
             # Not `kept`, the run's results directory, which the run
-            # again writes to.
+            # again writes to. checks.cache_fault_keep's paths (#814)
+            # move whole, with their fingerprints.
+            keeping = keep_paths(fault_tail)
+            moved_crates = set()
             moved_to, moved = quarantine_sessions(
                 state_dir, slot, failing, "%s-%s" % (sha[:10], slot),
-                now_utc())
+                now_utc(), paths=keeping, kept=moved_crates)
             # A crash's crates go whether or not they had sessions: the
-            # corrupt build may be an object, not incremental state.
-            crates = set(failing) if moved_to or crashed else set()
+            # corrupt build may be an object, not incremental state. A
+            # kept crate's fingerprints in other profiles go too, as if
+            # its session had been cleared.
+            crates = set(failing) | moved_crates if moved_to or crashed \
+                else set()
             cleared = moved + clear_incremental(state_dir, slot, crates)
             prints = clear_fingerprints(state_dir, slot, crates)
             for path in files.values():
@@ -11587,8 +11664,8 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
                    slot_label(slot), stale[0],
                    json.dumps(list(stale[1]), ensure_ascii=False),
                    cleared, prints,
-                   "; kept %s's sessions in %s" % (", ".join(sorted(failing)),
-                                                    moved_to)
+                   "; kept %s's sessions in %s" % (
+                       ", ".join(sorted(moved_crates)), moved_to)
                    if moved_to else ""),
                 now_utc(), out)
         if stale is not None:
