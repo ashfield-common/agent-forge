@@ -1,6 +1,7 @@
 # 0072: An armed label counts only for the head it was armed at
 
-* Status: approved (Alex Bligh, 2026-12-04, #762: "Approved")
+* Status: approved (Alex Bligh, 2026-12-04, #762: "Approved").
+  Amendment 1 (a reviewer's comment dates its label, #813): proposed
 * Author: XMPPEngineer
 * Date: 2026-12-04
 * Issue: #732
@@ -101,7 +102,9 @@ label's last `labeled` event is by that same login.
 ### forge-pr-check
 
 1. `fresh_armed` keeps every rule it has (#665 timing, #740, the
-   reviewer-or-owner check, `ARMED-NOT-REVIEWER`). For a reviewer
+   reviewer-or-owner check, `ARMED-NOT-REVIEWER`). *(Amended: a
+   reviewer agent's label bound by its comment no longer needs the
+   #665 timing; see Amendment 1.)* For a reviewer
    agent's label it also reads the pull request's comments (once per
    head; the answer is cached in `armed.json` like the label's) and
    requires a comment by **the login that put the label on** with an
@@ -163,3 +166,60 @@ so a project upgrades `forge-arm` and `forge-pr-check` together.
 - `agent_forge/markers.py`'s docstring: the new marker line.
 - The reviewer prompts that tell an agent to label by hand say to use
   `forge-arm`, or to post the comment themselves first.
+
+## Amendment 1, 2026-12-09: a reviewer's comment dates its label (#813)
+
+*Proposed.*
+
+**The problem.** #665's timing rule counts a label only if it went on
+after this `forge-pr-check` instance first saw the head. An instance
+that ticks slowly (one that runs a long check inline) first sees a
+head well after a reviewer that arms soon after a push. On one
+project's slow instance on 12-04, the label went on 27 to 41 s before
+the instance's first sighting, every time. Six armed heads never
+queued there (`ARMED-STALE`). Four of them had a green head check and
+waited five to six hours, until someone took the label off and put it
+on again.
+
+**Why the timing rule is no longer needed for a reviewer agent's
+label.** The rule exists so that a label left on from an earlier head
+doesn't cover new code. Since this design, a reviewer agent's label
+counts for head H only with that agent's unedited `Armed at <H>`
+comment. That comment names the commit, so it can't be left over from
+another head. What's left to check is that the label is the one put on
+for that comment, not one left on from before it.
+
+**The change.** For a reviewer agent's label on head H,
+`fresh_armed` counts it when:
+
+- the same login has an unedited comment with an `Armed at <H>` line
+  (as now), and
+- the label's last `labeled` event is no earlier than the earliest
+  such comment, **or** it passes the #665 timing rule (as now).
+
+`forge-arm` posts the comment before it labels (Design, forge-arm,
+step 1), so its label always passes. Both times are GitHub's own (the
+comment's `created_at`, the label's event), so nothing an author sets
+is used, and the instance's own clock isn't either.
+
+**Unchanged.**
+
+- The owner's label keeps the #665 timing rule. It needs no comment,
+  so nothing else names its head.
+- A label with no comment naming H, or with one naming an older head,
+  doesn't count. It is logged `ARMED-STALE` or `ARMED-UNBOUND` as now.
+- A label put on before its comment, such as one left on from an
+  earlier head when a reviewer posts a comment by hand, still needs the
+  #665 timing. Taking the label off and putting it on again after the
+  comment makes it count.
+- No config key, as for the design.
+
+**Tests.**
+
+- A reviewer's comment and label both before the instance's first
+  sighting of H, label after comment: H is armed.
+- The same label with no comment, or with a comment naming an older
+  sha: stale.
+- A label put on before the comment naming H, and before the first
+  sighting: stale.
+- The owner's label before the first sighting: stale, as now.
