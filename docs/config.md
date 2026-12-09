@@ -779,9 +779,15 @@ trains like any other (agent-forge #472).
 needs `code_owners`; agent-forge #153), makes that hold visible to an
 owner who works from a list of asks: the first live tick that holds a
 pull request for a code owner at a head opens one issue, titled
-`title` with `{pr}` filled in (default `#{pr} waits for a code owner's
-approval`), naming the head and the `held` reason, labelled `labels`
-(such as the project's `labels.waiting_on_owner`). It is closed, with a
+`title` with `{pr}` filled in, and `{title}` with the pull request's
+title (default `#{pr} waits for a code owner's approval`), naming the
+head and the `held` reason, labelled `labels` (such as the project's
+`labels.waiting_on_owner`). It says what the pull request is, as read
+when it opens (agent-forge #819): its author, the owned paths it changes
+that no owner has approved (the first ten), and its title and its
+description's first paragraph (comments and headings skipped, about 600
+characters) in a code block, so nothing quoted from it mentions anyone
+or links an issue. It is closed, with a
 comment saying why, once the pull request is closed, has a new head, or
 is judged and not held; a new head that is held opens a new one. One
 not judged on a tick, because it stopped being a candidate for another
