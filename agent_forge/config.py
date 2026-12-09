@@ -223,7 +223,7 @@ CHECKS = {"context": str, "poster": str, "steps": list, "caches": dict,
           "main": str, "main_red_issue": dict, "drop_env": list,
           "keep_ignored": list, "red_comment": bool, "instances": dict,
           "host_fault_text": list, "cache_fault_text": list,
-          "cache_fault_crash": dict,
+          "cache_fault_crash": dict, "cache_fault_keep": list,
           "step_alert": dict, "cpu_share": str,
           "side_by_side": dict, "merger_cpu_weight": int,
           "main_cpu_weight": int,
@@ -277,6 +277,35 @@ WRITE_REFUSED_ALERT = {"tell": list, "after_minutes": int,
 # from the block alone and never inherited, because they describe the
 # first host's tracer (BLOCK_ONLY), or from `checks` alone, because they
 # belong to the context the Merger requires (CHECKS_ONLY).
+def cache_fault_keep_problems(entries, where):
+    """What is wrong with a `cache_fault_keep` list (agent-forge #814):
+    each entry {"text": [string], "paths": [glob]}, `text` non-empty
+    strings, all in a cache fault's tail for the entry to apply, and
+    `paths` non-empty globs relative to a slot's cache, each naming an
+    `incremental` directory (its last part `incremental`), never
+    absolute nor climbing out with `..`."""
+    problems = []
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) - {"text", "paths"}:
+            problems.append("%s: %r is not {\"text\": [...], \"paths\": "
+                            "[...]}" % (where, entry))
+            continue
+        text, paths = entry.get("text"), entry.get("paths")
+        if not (isinstance(text, list) and text and all(
+                isinstance(t, str) and t.strip() for t in text)):
+            problems.append("%s: %r's text is not a list of non-empty "
+                            "strings" % (where, entry))
+        if not (isinstance(paths, list) and paths and all(
+                isinstance(p, str) and p.strip()
+                and not p.startswith("/") and ".." not in p.split("/")
+                and p.rstrip("/").split("/")[-1] == "incremental"
+                for p in paths)):
+            problems.append("%s: %r's paths are not globs relative to a "
+                            "slot's cache, each ending in `incremental`"
+                            % (where, entry))
+    return problems
+
+
 def cache_fault_crash_problems(block, where):
     """What is wrong with a `cache_fault_crash` block (agent-forge #688):
     `signals` a non-empty list of signal names (`SIGSEGV`), `patterns`
@@ -315,7 +344,7 @@ INSTANCE_INHERITED = ("slots", "memory_max", "cpu_weight", "cpu_quota",
                       "keep_ignored", "drop_env", "merge_default",
                       "red_comment", "max_wait_minutes", "host_fault_text",
                       "cache_fault_text", "cache_fault_crash",
-                      "step_alert", "cpu_share",
+                      "cache_fault_keep", "step_alert", "cpu_share",
                       "side_by_side", "warm", "approved_first", "order",
                       "write_refused_alert")
 INSTANCE_BLOCK_ONLY = ("depends", "tracer", "depends_minutes", "fast_lane",
@@ -1572,6 +1601,9 @@ def _check_checks(checks, data, problems, where="checks"):
                     for text in entry)):
                 problems.append("%s.cache_fault_text: %r is not a list of "
                                 "non-empty strings" % (where, entry))
+    if isinstance(checks.get("cache_fault_keep"), list):
+        problems += cache_fault_keep_problems(
+            checks["cache_fault_keep"], where + ".cache_fault_keep")
     if isinstance(checks.get("cache_fault_crash"), dict):
         problems += cache_fault_crash_problems(
             checks["cache_fault_crash"], where + ".cache_fault_crash")
