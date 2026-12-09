@@ -2601,18 +2601,20 @@ def armed_prs(heads, fresh=None):
 
 
 def armed_named(pr, login, token, run=sh):
-    """The head shas a comment by `login` on pull request pr names on an
-    `Armed at <sha>` line (designs/0072, `markers.armed_shas`), or None
-    if GitHub can't say. Only a comment never edited since it was posted
+    """{sha: when}: the head shas a comment by `login` on pull request
+    pr names on an `Armed at <sha>` line (designs/0072,
+    `markers.armed_shas`), each with when the earliest such comment was
+    posted (GitHub's `created_at`, or None if it gave none), or None if
+    GitHub can't say. Only a comment never edited since it was posted
     counts: the record is the reviewer's word as written."""
     got = gh(["--paginate", "repos/%s/issues/%d/comments?per_page=100"
               % (REPO_SLUG, pr), "--jq",
               '.[] | {login: (.user.login // ""), body: (.body // ""), '
-              'unedited: (.created_at != null '
+              'at: .created_at, unedited: (.created_at != null '
               'and .updated_at == .created_at)} | tojson'], token, run)
     if got.returncode != 0:
         return None
-    named = set()
+    named = {}
     for line in got.stdout.splitlines():
         try:
             comment = json.loads(line)
@@ -2620,7 +2622,13 @@ def armed_named(pr, login, token, run=sh):
             continue
         if isinstance(comment, dict) and comment.get("unedited") is True \
                 and str(comment.get("login", "")).lower() == login:
-            named |= markers.armed_shas(comment.get("body"))
+            at = comment.get("at") if isinstance(comment.get("at"),
+                                                 str) else None
+            for sha in markers.armed_shas(comment.get("body")):
+                before = named.get(sha)
+                if sha not in named or (at is not None and (
+                        before is None or at < before)):
+                    named[sha] = at
     return named
 
 
@@ -2652,6 +2660,16 @@ def fresh_armed(heads, state_dir, token, when, run=sh, out=print):
     logged ARMED-UNBOUND once per head and asked again like a stale one,
     since the comment may still be on its way. The owner's label needs
     none: it releases nothing.
+
+    A reviewer agent's label bound so counts, too, when it went on no
+    earlier than the earliest such comment, whenever this instance
+    first saw the head (designs/0072, amendment 1, agent-forge #813):
+    the comment names the commit, so the label can't be one left on
+    from another head, and forge-arm posts it before it labels. Both
+    times are GitHub's. Without this, an instance that ticks slowly
+    first saw a head after a reviewer that armed soon after the push,
+    every time, and the head never queued there (seen on 12-04: six
+    heads, four of them green, held five to six hours).
 
     Returns (fresh, by_reviewer): the head shas armed fresh, for
     ordering, and those of them a reviewer agent armed, for release.
@@ -2722,16 +2740,25 @@ def fresh_armed(heads, state_dir, token, when, run=sh, out=print):
                 if by not in REVIEWER_LOGINS:
                     # The owner's: it orders, but releases nothing (#578).
                     entry["owner"] = True
-                elif timely:
+                else:
                     # designs/0072: only for a head the reviewer named.
                     named = armed_named(pr, by, token, run)
-                    entry["fresh"] = named is not None and sha in named
-                    if named is not None and not entry["fresh"] \
+                    bound = named is not None and sha in named
+                    # Amendment 1 (#813): put on no earlier than the
+                    # comment naming the head, whenever it was first seen.
+                    try:
+                        dated = bound and named[sha] is not None \
+                            and labeled >= parse(named[sha])
+                    except ValueError:
+                        dated = False
+                    entry["fresh"] = bound and (timely or dated)
+                    if timely and named is not None and not bound \
                             and not was.get("logged"):
                         log(state_dir, "ARMED-UNBOUND #%d %s: %s put on by "
                             "%s, who named no armed head here; not counted"
                             % (pr, sha[:10], ARMED_LABEL, got[0]), when, out)
                         entry["logged"] = True
+                    timely = timely or dated
                 if not timely and not was.get("logged"):
                     log(state_dir, "ARMED-STALE #%d %s: %s put on at %s, "
                         "not after the head was first seen (%s); not "
