@@ -37,7 +37,7 @@ A new `checks.step_alert`, off unless configured:
 
 ```json
 "step_alert": {"growth": 1.5, "min_seconds": 30, "window_days": 7,
-               "labels": ["bug"], "owner": "BuildEngineer"}
+               "labels": ["bug"], "owner": "UIDev"}
 ```
 
 **What counts as a step's time.** Only runs of the step itself count.

@@ -316,7 +316,7 @@ class ADelimiterBesideTheReference(unittest.TestCase):
         for line in ("is a transcript, and #1857's fix (#1863, open) "
                      "makes the default name",
                      "ordering fixes (#1652, #1653) between them.",
-                     "internal/pipeline, internal/remediate: two "
+                     "widget/render, widget/layout: two "
                      "doc-comment-contradicts-code fixes (#331, #323)"):
             with self.subTest(line=line):
                 self.assertEqual(tool.closers("s\n\n" + line + "\n"), set())
@@ -411,7 +411,7 @@ REAL_1253 = ("**This does not close #1159.** That closes once the apply has "
 class AFieldThatLagsTheBody(unittest.TestCase):
 
     LOG = "subject with no keyword\n\nbut fixes #1816 down here\x00"
-    SUBJECT = "httpserve: bound the constants (Fixes #1816)\n\nno keyword\x00"
+    SUBJECT = "widgetd: bound the constants (Fixes #1816)\n\nno keyword\x00"
 
     def run_main(self, body, declared=(), title="t", log=None,
                  argv=("a..b", "--pr", "1819"), the_project=None):
@@ -678,7 +678,7 @@ class MainThroughThePullRequest(unittest.TestCase):
 
 class ASubjectOnlyCloser(unittest.TestCase):
 
-    SUBJECT_ONLY = ("httpserve: bound the constants (Fixes #1816)\n\n"
+    SUBJECT_ONLY = ("widgetd: bound the constants (Fixes #1816)\n\n"
                     "no keyword here\x00")
 
     def run_main(self, declared, argv=("a..b", "--pr", "1819"), log=None):
@@ -1817,7 +1817,7 @@ class TheMergeGate(unittest.TestCase):
     from a checkout of the default branch, nothing the gate needs may be
     local: every git read fails here, and the verdict still comes."""
 
-    SUBJECT_ONLY = "httpserve: bound the timeouts (Fixes #1816)\n\nno keyword\x00"
+    SUBJECT_ONLY = "widgetd: bound the timeouts (Fixes #1816)\n\nno keyword\x00"
 
     def gate(self):
         found = [argv for argv in example()["merge"]["gate"]

@@ -3,7 +3,7 @@
 * Status: approved (Alex Bligh, 2026-11-15, on #407: "Approved")
 * Author: XMPPEngineer
 * Date: 2026-11-14
-* Issue: #392 (research: FleetResearcher)
+* Issue: #392 (research)
 
 ## Summary
 
@@ -66,7 +66,7 @@ Smaller changes don't remove the double test:
 
 ### The replay
 
-FleetResearcher replayed real days through the Merger simulation. Each
+A research agent replayed real days through the Merger simulation. Each
 head got a 4-minute quick check, full runs went only to trains, and
 approvals followed the simulated check's green, not the trace's times.
 On one day (192 pull requests; full runs 22.6 minutes on a head and

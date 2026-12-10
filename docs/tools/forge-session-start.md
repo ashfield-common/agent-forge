@@ -123,7 +123,7 @@ the unattributed name.
    `session_start.skip_labels` label are left out, and the brief says
    how many, so the list never reads as complete when it isn't.
 5. The agent's role: the body of the `## <agent>` section of the roles
-   file. One section can brief several agents: `## LeadDev, LeadDev2`.
+   file. One section can brief several agents: `## UIDev, UIDev2`.
    The section ends at the next `## ` heading. An agent with no section
    is told so.
 

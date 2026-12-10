@@ -2189,14 +2189,14 @@ class HostLock(StateCase):
 
     def test_a_holder_is_waited_for_then_given_up_on_naming_it(self):
         os.mkdir(self.folder)
-        pathlib.Path(self.folder, "owner").write_text("SyncDev timing X\n")
+        pathlib.Path(self.folder, "owner").write_text("UIDev timing X\n")
         ticks = iter([0, 30, 61])
         slept, said = [], []
         folder, why = pc.take_host_lock(
             self.state_dir, "#7", "a" * 40, said.append,
             sleep=slept.append, clock=lambda: next(ticks))
         self.assertIsNone(folder)
-        self.assertIn("is held (SyncDev timing X); gave up after 1 minutes",
+        self.assertIn("is held (UIDev timing X); gave up after 1 minutes",
                       why)
         self.assertEqual(len(said), 1, "said once, not every look")
         self.assertEqual(slept, [pc.HOST_LOCK_POLL_S])
@@ -2217,7 +2217,7 @@ class HostLock(StateCase):
         """Issue 450: a run that waited wrote its start as "since",
         which fell inside the previous holder's time."""
         os.mkdir(self.folder)
-        pathlib.Path(self.folder, "owner").write_text("SyncDev turn X\n")
+        pathlib.Path(self.folder, "owner").write_text("UIDev turn X\n")
         taken = pc.parse("2026-11-16T10:06:00Z")
         ticks = iter([0, 0, 340])
 
@@ -2231,7 +2231,7 @@ class HostLock(StateCase):
         self.assertIn("since 2026-11-16T10:06:00Z", pc.lock_owner(folder))
         logged = pathlib.Path(self.state_dir, "verdicts.log").read_text()
         self.assertIn("2026-11-16T10:06:00Z LOCK-WAITED 340 s for #7 "
-                      "aaaaaaaaaa: SyncDev turn X", logged)
+                      "aaaaaaaaaa: UIDev turn X", logged)
         pc.release_host_lock(folder)
         self.assertFalse(os.path.exists(self.folder))
 

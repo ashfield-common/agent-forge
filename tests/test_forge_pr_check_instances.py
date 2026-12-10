@@ -914,7 +914,7 @@ class ReviewedHeads(ReviewedCase):
 
     def test_a_label_only_a_reviewer_or_the_owner_put_on_counts(self):
         # An author whose App can label its own pull request mustn't arm
-        # it (corp Security, on agent-forge #731).
+        # it (a security review, on agent-forge #731).
         self.labeller[7] = "authorwidgetagent[bot]"
         self.tick([(7, base.SHA_A, "false", ["Review:armed"])])
         self.assertEqual(self.spawned, [])

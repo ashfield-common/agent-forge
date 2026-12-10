@@ -45,7 +45,7 @@ name.
 
 **Then the agent's own role**: its `## <Name>` section of the roles
 file (`docs.roles`, default docs/roles.md). One section can brief
-several agents that share a role: `## LeadDev, LeadDev2`. Read from the cron checkout
+several agents that share a role: `## UIDev, UIDev2`. Read from the cron checkout
 ($FORGE_CRON_CHECKOUT) when there is one, which is kept at the default
 branch, else from the configuration found from `cwd`; so a restarted
 session gets its brief back. An agent with no section is told so.
