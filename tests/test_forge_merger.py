@@ -3568,7 +3568,7 @@ class RelaySender(unittest.TestCase):
 
     def test_a_twin_takes_it_when_she_cannot(self):
         data = example()
-        data["agents"]["LeadDev"]["twins"] = ["WidgetLeadDev2"]
+        data["agents"]["LeadDev"]["twins"] = ["WidgetLeadDevTwin"]
         data["relay"] = {"url": "http://relay:8788",
                          "token_file": self.token_file}
         seen = []
@@ -3583,7 +3583,7 @@ class RelaySender(unittest.TestCase):
         send = m.relay_sender(config.Project(data, None), {}, opener)
         self.assertIsNone(send("LeadDev", "From: Merger\nx"))
         self.assertEqual(seen, ["http://relay:8788/agent/WidgetLeadDev",
-                                "http://relay:8788/agent/WidgetLeadDev2"])
+                                "http://relay:8788/agent/WidgetLeadDevTwin"])
 
 
     def test_her_stand_in_hears_while_she_is_away(self):

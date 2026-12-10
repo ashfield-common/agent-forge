@@ -225,13 +225,13 @@ class Check(unittest.TestCase):
 
     def test_twins_are_session_names(self):
         data = example()
-        data["agents"]["LeadDev"]["twins"] = ["WidgetLeadDev2"]
+        data["agents"]["LeadDev"]["twins"] = ["WidgetLeadDevTwin"]
         self.assertEqual(config.check(data), [])
         data["agents"]["LeadDev"]["twins"] = ["", 3]
         self.assertEqual(config.check(data),
                          ["agents.LeadDev.twins must be a list of session "
                           "names"])
-        data["agents"]["LeadDev"]["twins"] = "WidgetLeadDev2"
+        data["agents"]["LeadDev"]["twins"] = "WidgetLeadDevTwin"
         self.assertEqual(len(config.check(data)), 1)
 
     def test_areas_and_offer(self):
@@ -1761,11 +1761,11 @@ class ProjectQueries(unittest.TestCase):
     def test_sessions_are_hers_then_her_twins(self):
         self.assertEqual(self.p.sessions("LeadDev"), ["WidgetLeadDev"])
         data = example()
-        data["agents"]["LeadDev"]["twins"] = ["WidgetLeadDev2", "Spare"]
+        data["agents"]["LeadDev"]["twins"] = ["WidgetLeadDevTwin", "Spare"]
         p = config.Project(data, None)
         self.assertEqual(p.sessions("LeadDev"),
-                         ["WidgetLeadDev", "WidgetLeadDev2", "Spare"])
-        self.assertEqual(p.by_session()["WidgetLeadDev2"], "LeadDev")
+                         ["WidgetLeadDev", "WidgetLeadDevTwin", "Spare"])
+        self.assertEqual(p.by_session()["WidgetLeadDevTwin"], "LeadDev")
         self.assertEqual(p.by_session()["Helper"], "Helper")
 
     def test_areas_and_offered(self):
