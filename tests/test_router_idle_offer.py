@@ -196,20 +196,20 @@ class Idle(unittest.TestCase):
 
     def test_a_twin_idle_makes_her_idle_since_the_longest_idle(self):
         data = example()
-        data["agents"]["LeadDev"]["twins"] = ["WidgetLeadDev2"]
+        data["agents"]["LeadDev"]["twins"] = ["WidgetLeadDevTwin"]
         twin = rules.Roster(config.Project(data, None))
         listing = directory(entry("WidgetLeadDev", "busy"),
-                            entry("WidgetLeadDev2"))
+                            entry("WidgetLeadDevTwin"))
         got = rules.idle_agents(router.Context(twin, NOW, [], [],
                                                directory=listing))
         self.assertEqual(got, {"LeadDev": IDLE})
         listing = directory(entry("WidgetLeadDev", since=T1),
-                            entry("WidgetLeadDev2"))
+                            entry("WidgetLeadDevTwin"))
         got = rules.idle_agents(router.Context(twin, NOW, [], [],
                                                directory=listing))
         self.assertEqual(got, {"LeadDev": min(T1, IDLE)})
         listing = directory(entry("WidgetLeadDev", "busy"),
-                            entry("WidgetLeadDev2", "busy"))
+                            entry("WidgetLeadDevTwin", "busy"))
         self.assertEqual(rules.idle_agents(router.Context(
             twin, NOW, [], [], directory=listing)), {})
 
