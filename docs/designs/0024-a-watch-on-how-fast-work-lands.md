@@ -278,7 +278,7 @@ issue closes once a whole window passes with none. Off until listed in
 ## Sixth amendment (2026-11-14): what the gate costs a merge
 
 * Status: asked for by Alex Bligh (agent-forge #394, filed from
-  FleetResearcher's research into merge speed)
+  a research agent's study of merge speed)
 
 **Why.** None of the figures is the cost of the gate per change
 landed, which showed one project's trouble earliest. Over five days
