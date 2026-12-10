@@ -242,8 +242,19 @@ class Choose(StateCase):
         self.assertEqual(pc.main_needs(self.wt, main(), self.state_dir),
                          ["list"])
 
+    def test_main_needs_write_sets_when_asked(self):
+        # designs/0018: chain_writes_only needs each step's write set.
+        main = (git("rev-parse", MAIN_REF, cwd=self.wt), "")
+        self.record(self.first)
+        self.assertEqual(pc.main_needs(self.wt, main, self.state_dir), [])
+        self.assertEqual(pc.main_needs(self.wt, main, self.state_dir,
+                                       writes=True), ["list", "show"])
+        self.record(self.first, writes={"show": [], "list": ["out"]})
+        self.assertEqual(pc.main_needs(self.wt, main, self.state_dir,
+                                       writes=True), [])
+
     def test_compose(self):
-        old = self.record(self.first)
+        old = self.record(self.first, writes={"show": [], "list": ["out"]})
         tip = self.move_main({"A": "a2"})
         new = self.record(tip, steps=("show",), at=T0 + MINUTE, source="run")
         head = self.commit({"B": "b2"}, at=tip)
@@ -254,6 +265,9 @@ class Choose(StateCase):
         with open(path) as handle:
             written = json.load(handle)
         self.assertEqual(written["reads"], {"show": ["A"], "list": ["docs"]})
+        # A write set only where the chosen record has one.
+        self.assertEqual(written["writes"], {"list": ["out"]})
+        self.assertEqual(record["writes"], {"list": ["out"]})
         self.assertEqual(written["source"], "selection")
         # Not a record to choose from.
         self.assertEqual(len(trace.load_records(self.state_dir)), 2)
@@ -368,7 +382,9 @@ class Tick(StateCase):
                     state["waiting"][sha].update(got)
             pc.save(state_dir, state)
 
-    def tick(self, heads=(), when=T0, slots=2, running=None,
+    slots = 2
+
+    def tick(self, heads=(), when=T0, slots=None, running=None,
              merger_dir=None):
         run = FakeRun((is_pulls, done([], 0, heads_tsv(*heads))),
                       (lambda a: "rev-parse" in a,
@@ -381,7 +397,8 @@ class Tick(StateCase):
                     running if slot == 1 else None)):
             return pc.tick(self.state_dir, "tok", run,
                            lambda *a, **k: self.spawned.append((a, k)),
-                           self.lines.append, when=when, slots=slots,
+                           self.lines.append, when=when,
+                           slots=slots or self.slots,
                            checkout="/repo", merger_dir=merger_dir)
 
     def test_the_tip_goes_first_and_the_stale_head_waits(self):
@@ -398,6 +415,7 @@ class Tick(StateCase):
                          "at most 15m")
 
     def test_the_tip_goes_before_the_mergers_predictions_too(self):
+        self.slots = 1  # which goes first, not how many start
         # A held head waits on the tip's record; a prediction run first
         # would only make it wait out wait_minutes for nothing.
         prediction = {"pr": 2, "sha": "d" * 40, "tree": "e" * 40}
@@ -409,10 +427,27 @@ class Tick(StateCase):
         self.assertEqual([a[1:3] for a, _ in self.spawned], [(SHA_C, 0)])
 
     def test_a_head_that_needs_no_fresh_record_runs_beside_it(self):
+        self.slots = 1  # which goes first, not how many start
         self.estimates[SHA_A]["stale_steps"] = []
         self.tick([(7, SHA_A, REPO, "false")])
         # Pull requests first, as without fresh.
         self.assertEqual([a[1:3] for a, _ in self.spawned], [(SHA_A, 7)])
+
+    def test_a_spare_slot_takes_the_next_after_the_tip(self):
+        prediction = {"pr": 2, "sha": "d" * 40, "tree": "e" * 40}
+        with mock.patch.object(pc, "TEST_AHEAD", True), \
+                mock.patch.object(pc, "merger_first", lambda *a: None), \
+                mock.patch.object(pc, "merger_ahead",
+                                  lambda *a: [prediction]):
+            self.tick([(7, SHA_A, REPO, "false")], merger_dir="/merger")
+        self.assertEqual([(a[1], a[2], a[4]) for a, _ in self.spawned],
+                         [(SHA_C, 0, 1), ("d" * 40, 2, 2)])
+
+    def test_the_tip_runs_beside_a_head_in_the_same_tick(self):
+        self.estimates[SHA_A]["stale_steps"] = []
+        self.tick([(7, SHA_A, REPO, "false")])
+        self.assertEqual([(a[1], a[2], a[4]) for a, _ in self.spawned],
+                         [(SHA_A, 7, 1), (SHA_C, 0, 2)])
 
     def test_after_wait_minutes_it_runs_as_now(self):
         self.tick([(7, SHA_A, REPO, "false")])
@@ -543,6 +578,8 @@ class Records(RepoCase):
         self.assertEqual(record["reads"]["show"], self.record_of(
             self.first)["reads"]["show"])
         self.assertEqual(record["from"], {"list": "run", "show": main_path})
+        # Write sets too (designs/0018): traced, or carried with the reads.
+        self.assertEqual(record["writes"], {"list": [], "show": []})
         # `base` is given CHECK_BASE, so a narrowed run says too little.
         self.assertNotIn("base", record["reads"])
         selection = self.state()["results"][head]["selection"]

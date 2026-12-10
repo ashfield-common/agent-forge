@@ -35,9 +35,17 @@ printing an empty list that reads as "you own nothing". The items are
 the open issues and pull requests labeled `<labels.owner_prefix><agent>`
 (default `Owner:`), with their `<labels.status_prefix>` labels (default
 `Status:`).
+Items carrying one of `session_start.skip_labels` (default none) are
+left out, such as heartbeat issues a cron job keeps under an owner,
+which are machinery rather than work; the brief says how many it left
+out, so the list never reads as complete when it isn't. An unstamped
+worktree is told to run `session_start.identity_command` (default
+forge-worktree-identity), for a project that wraps it under its own
+name.
 
 **Then the agent's own role**: its `## <Name>` section of the roles
-file (`docs.roles`, default docs/roles.md). Read from the cron checkout
+file (`docs.roles`, default docs/roles.md). One section can brief
+several agents that share a role: `## UIDev, UIDev2`. Read from the cron checkout
 ($FORGE_CRON_CHECKOUT) when there is one, which is kept at the default
 branch, else from the configuration found from `cwd`; so a restarted
 session gets its brief back. An agent with no section is told so.
@@ -64,6 +72,10 @@ Assume nothing you started before this is still running. In short:
 - Don't ask CronList: it's session-scoped, so it's empty either way. Persistent routines are behind RemoteTrigger action: list.
 - Check your tools rather than assuming: ToolSearch select:SendMessage,ListAgents.
 - Scratch state you left behind (worktrees, files in /tmp) may be half-finished. Check it before relying on it."""
+
+CONVENTIONS = """\
+Conventions for everything you write:
+- Times are UTC, written with a Z: 22:31Z, 2026-11-20T22:31Z. Never a local zone or offset (BST, CET, GMT+1, +01:00, "local"), in messages, comments, commit messages, issues or logs. Convert any time you quote, including one a person or another agent gave you in their own zone."""
 
 
 def agent_name(cwd, unstamped, run=subprocess.run):
@@ -101,12 +113,28 @@ def listing_path(project, agent):
         project.repo, urllib.parse.quote(owner + agent, safe=":"))
 
 
+class Listing(list):
+    """The listed items, and how many were left out by a skip label."""
+    skipped = 0
+
+
+def identity_command_of(project):
+    """What an unstamped worktree is told to run, before `<YourName>`."""
+    return ((project.section("session_start").get("identity_command")
+             if project else None) or "forge-worktree-identity").strip()
+
+
+def skip_labels_of(project):
+    return tuple(project.section("session_start").get("skip_labels") or ())
+
+
 def open_items(project, agent, token, call=github.api_call):
     """[(number, "PR"|"issue", status labels, title)], or an error string.
 
     The agent's open items, PRs included, since the issues endpoint
-    returns both. At most 100: an agent owning more has a different
-    problem.
+    returns both, less those with a `session_start.skip_labels` label
+    (counted in the result's `skipped`). At most 100: an agent owning
+    more has a different problem.
     """
     _, status_prefix = labels_of(project)
     status, raw = github.rest(token, "GET", listing_path(project, agent),
@@ -117,9 +145,13 @@ def open_items(project, agent, token, call=github.api_call):
                                           ": " + message if message else ""))[:200]
     if not isinstance(raw, list):
         return "GitHub returned %s, not a list" % type(raw).__name__
-    items = []
+    skip = skip_labels_of(project)
+    items = Listing()
     for it in raw:
         labels = [l.get("name", "") for l in it.get("labels") or []]
+        if any(l in skip for l in labels):
+            items.skipped += 1
+            continue
         # A PR is marked by the key's presence, not by what it holds.
         items.append((it.get("number"),
                       "PR" if "pull_request" in it else "issue",
@@ -129,8 +161,9 @@ def open_items(project, agent, token, call=github.api_call):
 
 
 def role_of(agent, path):
-    """The body of `agent`'s `## <agent>` section of the roles file, or
-    None when it has none or the file can't be read."""
+    """The body of `agent`'s section of the roles file: the one headed
+    `## <agent>`, or `## <agent>, <another>` for agents sharing it. None
+    when it has none or the file can't be read."""
     try:
         with open(path, encoding="utf-8") as handle:
             text = handle.read()
@@ -141,7 +174,7 @@ def role_of(agent, path):
         if line.startswith("## "):
             if inside:
                 break
-            inside = line[3:].strip() == agent
+            inside = agent in [n.strip() for n in line[3:].split(",")]
         elif inside:
             body.append(line)
     return "\n".join(body).strip() or None
@@ -153,14 +186,15 @@ def brief(source, agent, items, project=None, now=None, role=None,
     now = now or datetime.datetime.now(datetime.timezone.utc)
     lines = ["Session %s at %s%s." % (source, now.strftime("%Y-%m-%dT%H:%MZ"),
                                       " for " + agent if agent else ""),
-             CHECKLIST, ""]
+             CHECKLIST, "", CONVENTIONS, ""]
     owner = labels_of(project)[0] if project else "Owner:"
     if not agent:
         lines.append("This worktree has no agent identity in its own config "
                      "(git config --worktree user.name is unset or the "
                      "unattributed name; a name set for the whole repository "
                      "does not count), so your open items can't be listed. "
-                     "Run forge-worktree-identity <YourName> first.")
+                     "Run %s <YourName> first."
+                     % identity_command_of(project))
     elif isinstance(items, str):
         lines.append("Could not list your open items (%s). Run this "
                      "yourself:\n  gh api '%s'"
@@ -176,6 +210,10 @@ def brief(source, agent, items, project=None, now=None, role=None,
             lines.append("  #%s %-5s %s%s" % (
                 number, kind, (",".join(statuses) + " ") if statuses else "",
                 title[:90]))
+    skipped = getattr(items, "skipped", 0)
+    if agent and skipped:
+        lines.append("  (%d more not listed: they carry a "
+                     "session_start.skip_labels label)" % skipped)
     if agent:
         lines.append("")
         lines.append("Your role (%s, ## %s):\n%s" % (roles_name, agent, role)

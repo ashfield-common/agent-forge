@@ -13,15 +13,78 @@ defaults to the last `--hours` (24) up to now.
 - runs by kind: pull-request heads, the Merger's predictions (AHEAD) and
   the default branch;
 - verdicts posted without a run (MATCHED);
-- the Merger's predictions: how many a later head was matched to (so
-  posted without running), and the run time of those that were not;
+- the Merger's predictions: how many were used, by a later head
+  matched to one (so posted without running), by a batch whose top's
+  green covered its merges (COVERED), or by a train the Merger merged
+  on its top's green (a green line in the Merger's `batches.jsonl` with
+  a merge, whose top tree the check's `state.json` maps to the
+  prediction's run), and the run time of those that were not;
+- red predictions whose red steps ran once more (RETRIED, with
+  `merge.test_ahead.retry_red`), and how many were green the second
+  time; and predictions stopped once the Merger no longer predicted
+  them (STOPPED-SPENT, with `stop_spent`). Shown only when some were;
+- the seconds lost to train tops stopped because their train changed
+  (`stopped_lost`, agent-forge #706): from the ` ran=<s>s cause=<why>`
+  that ends each STOPPED-SPENT and STOPPED-TOP line that stopped a run,
+  the stops and seconds in the window, by day (UTC) and by cause
+  (`main-moved`, `push`, `left`, `urgent`, `re-cut`, `unknown`). Shown
+  only when some were;
 - the time each run spent waiting for a slot, and running;
 - how busy the slots were: the run time of runs that finished in the
   window, over `checks.slots` times the window. The fast lane's runs
-  count, but not its slot, so near 100% means heads queue.
+  count, but not its slot, so near 100% means heads queue. With
+  `checks.quick` (designs/0055), its slots count too, as its runs do:
+  without them a project checking every head in the quick tier reads
+  over 100% however idle its slots are. With `checks.helpers`
+  (designs/0066), each helper's runs count too (the home host's
+  `VERDICT` lines ending ` host=<helper>`), and so do its slots; each
+  host is shown apart (`hosts`), and the helpers' CPU time
+  (agent-forge #703);
+- the CPU time of the default branch's runs (`main_cpu`, from the
+  check's `state.json`, which records each step's CPU seconds): each
+  run's total over its steps, and each step's, for the runs that
+  finished in the window. The default branch's runs are the steady
+  series: a pull request's run may test only what it changed;
+- the CPU time of every run that finished in the window, of every kind
+  (`cpu_all`: CPU-seconds and runs, from the same `step_cpu`); a run
+  stopped before its verdict records none, so it isn't counted;
+- the scoped steps' time (`scoped_seconds`, designs/0048): on how many
+  runs that finished in the window they ran, and how long they took
+  there, together on each run and in all. Shown only when some did;
+- the test units the runs selected (`units_selected`, designs/0065):
+  from the `selected N of M (P%)` line `forge-units select --why`
+  leaves in a step's log, the units chosen and listed over the runs
+  that left one, and the spread of each run's share. Shown only when
+  some run did;
+- with `checks.quick` (designs/0055), the two tiers apart (`tiers`):
+  for the quick runs on heads and the full runs (trains and the default
+  branch), the runs, their slot time, the reds and the waits for a
+  slot, from the `tier=` each verdict line carries, and the spread
+  of their run times (`ran`), and each tier's busy share: its run time
+  over its own slots (`checks.slots` for the full tier,
+  `checks.quick.slots` for the quick one) times the window. Shown only
+  when some line has one; and
+  each quick run's CPU time over its steps (`quick_cpu`), from the
+  same `step_cpu` as `cpu_all`, and, with `stats.part_line`, each
+  step's parts as its log says them (`steps_parts`, agent-forge #548);
+- where red runs went red (`red_steps`, agent-forge #687): over the
+  red runs of each tier that finished in the window, from each
+  verdict's `red_at`, the seconds into the run its first failed step
+  failed and the seconds the run went on after that, overall and by
+  that step. Shown only when some red run has one;
+- red train tops per merge (`red_train_tops_per_merge`, designs/0055):
+  the Merger's predictions (a train's or batch's top) whose run went
+  red, over the merges in the window. Each is a red no head's own check
+  found, and a hand-back to come, so it says which side of the load a
+  project is on: climbing, the quick tier misses too much.
 
 **The merge queue** (`merger.jsonl`):
 - merges in the window, and per hour;
+- how many approved pull requests waited in the queue during the
+  window (`waiting`, in the JSON), and for how long the queue held at
+  least one (`held_seconds`): merges over that time is the rate while
+  there was work to merge, so a low rate with little to merge can be
+  told from a slow queue;
 - for each merge, the time since its head last joined the queue;
 - hand-backs by cause, each (pull request, head, cause) counted once.
 
@@ -35,21 +98,45 @@ and idle (`presence.jsonl`, from v0.4.41), also the part of those hours
 she was idle: waiting on her own work, not merely working on something
 else meanwhile.
 
+**The nightly** (forge-nightly's `nightly.json`, designs/0028): with a
+`nightly` section, `nightly_red_hours`, the hours from the end of the
+last green nightly to the end of the window while the newest nightly
+forge-nightly judged is red, and 0 while it is green. It is a reading
+of forge-nightly's state, not of the window's records, so it is the
+figure now even for a window that ended earlier.
+
+**GitHub Actions minutes** (`--actions`, GitHub): the workflow runs
+created in the window, and every job of every attempt of each, from the
+runs and jobs APIs. The billing API is never read. A job's minutes are
+its run time rounded up to a whole minute, as GitHub bills (`job_minutes`).
+A job that never started counts zero, and one still running is left out
+and counted apart. Jobs on self-hosted runners are counted but not
+billed. The minutes are broken down by workflow, by job, by the event
+that started the run, by run conclusion, by attempt (first run or
+rerun), by runner OS and by who triggered the run. For a private
+repository there is also a total weighted by `RUNNER_MULTIPLIERS`, the
+rates GitHub bills private repositories' macOS and Windows minutes at;
+a public repository's standard runners cost nothing, so it has none.
+`--no-github` leaves it out.
+
 Exit status: 0 the report was written; 2 no configuration or no records.
 """
 
 import argparse
 import collections
 import datetime
+import gzip
 import json
 import os
 import re
 import sys
+import zlib
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 
-from agent_forge import config, github, locks  # noqa: E402
+from agent_forge import config, github, locks, nightly  # noqa: E402
+from agent_forge import numbers  # noqa: E402
 
 VERDICT_RE = re.compile(
     r"^(\S+) VERDICT (AHEAD )?(#\d+|main) ([0-9a-f]+): (green|red)(\S*)"
@@ -58,7 +145,32 @@ MAIN_RE = re.compile(r"^(\S+) MAIN-(GREEN|RED) main ([0-9a-f]+): \S+ "
                      r"waited=(\d+)s ran=(\d+)s")
 MATCHED_RE = re.compile(r"^(\S+) MATCHED ")
 USED_RE = re.compile(r"prediction for #(\d+) ([0-9a-f]{10})")
+# A batch's top whose green covered the batch's merges (forge-pr-check's
+# COVERED line) was used too: the top is the batch's last pull request.
+COVERED_RE = re.compile(r"batch #\d+\.\.#(\d+) tested green as "
+                        r"([0-9a-f]{10})")
+# A prediction's red steps run once more (merge.test_ahead.retry_red),
+# and a prediction the Merger no longer predicts stopped (stop_spent).
+RETRIED_RE = re.compile(r"^(\S+) RETRIED AHEAD \S+ ([0-9a-f]{10}): .*: "
+                        r"(green|red again)")
+SPENT_RE = re.compile(r"^(\S+) STOPPED-SPENT ")
+# agent-forge #706: a train top's run stopped because its train changed
+# (STOPPED-SPENT, STOPPED-TOP) ends with what it cost: the seconds it had
+# run and the cause forge-pr-check had from the Merger.
+LOST_RE = re.compile(r"^(\S+) STOPPED-(?:SPENT|TOP) .*; stopping the run "
+                     r".* ran=(\d+)s cause=(\S+)")
+# designs/0055: with checks.quick, a verdict line carries its run's tier
+# (other notes, such as `place=`, may follow it).
+TIER_RE = re.compile(r" tier=(quick|full)(?=\s|$)")
+TIER_NAMES = ("quick", "full")
+# agent-forge #703: a helper host's run, written to the home host's
+# verdicts.log when its record is taken, ends ` host=<helper>`.
+HOST_RE = re.compile(r" host=(\S+)$")
+# What the home host's own runs are called in the split by host.
+HOME = "here"
 DEFAULT_SLOTS = 2
+# forge-pr-check's default for checks.quick.slots.
+DEFAULT_QUICK_SLOTS = 1
 BATCH = 40
 
 CAUSES = (
@@ -115,17 +227,65 @@ def read_lines(path):
         return []
 
 
-def check_stats(lines, since, until, slots):
-    """The build check's figures from verdicts.log's lines."""
+def helper_slots(checks, slots):
+    """{helper: its slots} from checks.helpers.hosts (designs/0066): a
+    block's `slots`, else checks.slots, as the helper reads them."""
+    helpers = checks.get("helpers")
+    hosts = helpers.get("hosts") if isinstance(helpers, dict) else None
+    if not isinstance(hosts, dict):
+        return {}
+    return {name: (block.get("slots", slots) if isinstance(block, dict)
+                   else slots)
+            for name, block in sorted(hosts.items())}
+
+
+def check_stats(lines, since, until, slots, quick_slots=0, used=(),
+                helper_slots=None):
+    """The build check's figures from verdicts.log's lines. `slots` is
+    checks.slots, `quick_slots` checks.quick.slots (0 without the quick
+    tier): both are the capacity the busy share is over. `used` holds
+    more predictions, as (pull request, sha[:10]), that were used
+    (`train_used`). `helper_slots` is {helper: its slots}, from
+    checks.helpers.hosts (agent-forge #703): they add to the capacity,
+    in the quick tier when there is one (a helper runs only quick runs
+    then), and each host's runs are counted apart too (`hosts`)."""
+    helper_slots = dict(helper_slots or {})
     runs = collections.Counter()
     red = collections.Counter()
     waited, ran, pr_total = [], [], []
     matched = 0
     busy = 0
     predictions = {}
-    used = set()
+    used = set(used)
+    retried, retried_green, spent = 0, 0, 0
+    lost = {"stops": 0, "seconds": 0, "by_day": {}, "by_cause": {}}
+    tiers = {}
+    hosts = {}
     for line in lines:
+        hit = LOST_RE.match(line)
+        if hit and since <= parse_time(hit.group(1)) < until:
+            seconds = int(hit.group(2))
+            lost["stops"] += 1
+            lost["seconds"] += seconds
+            day = lost["by_day"].setdefault(hit.group(1)[:10],
+                                            {"stops": 0, "seconds": 0})
+            day["stops"] += 1
+            day["seconds"] += seconds
+            cause = hit.group(3).split(":")[0]
+            lost["by_cause"][cause] = lost["by_cause"].get(cause, 0) \
+                + seconds
+        hit = RETRIED_RE.match(line)
+        if hit and since <= parse_time(hit.group(1)) < until:
+            retried += 1
+            retried_green += hit.group(3) == "green"
+            continue
+        hit = SPENT_RE.match(line)
+        if hit and since <= parse_time(hit.group(1)) < until:
+            spent += 1
+            continue
         for hit in USED_RE.finditer(line):
+            used.add((hit.group(1), hit.group(2)))
+        for hit in COVERED_RE.finditer(line):
             used.add((hit.group(1), hit.group(2)))
         got = VERDICT_RE.match(line) or MAIN_RE.match(line)
         if got is None:
@@ -136,6 +296,10 @@ def check_stats(lines, since, until, slots):
         when = parse_time(got.group(1))
         if not since <= when < until:
             continue
+        helper = HOST_RE.search(line)
+        by_host = hosts.setdefault(helper.group(1) if helper else HOME, {
+            "runs": 0, "red": 0, "conflict": 0, "seconds": 0,
+            "waited": [], "ran": []})
         if got.re is MAIN_RE:
             kind, colour = "main", got.group(2).lower()
             w, r = int(got.group(4)), int(got.group(5))
@@ -147,9 +311,25 @@ def check_stats(lines, since, until, slots):
                 # Red at once for a conflict: nothing ran.
                 red[kind] += 1
                 runs["conflict"] += 1
+                by_host["conflict"] += 1
                 continue
             w, r = int(got.group(7)), int(got.group(8))
         runs[kind] += 1
+        by_host["runs"] += 1
+        by_host["red"] += colour == "red"
+        by_host["seconds"] += r
+        by_host["waited"].append(w)
+        by_host["ran"].append(r)
+        tier = TIER_RE.search(line)
+        if tier:
+            got_tier = tiers.setdefault(tier.group(1), {
+                "runs": 0, "red": 0, "seconds": 0, "waited": [],
+                "ran": []})
+            got_tier["runs"] += 1
+            got_tier["red"] += colour == "red"
+            got_tier["seconds"] += r
+            got_tier["waited"].append(w)
+            got_tier["ran"].append(r)
         if kind == "prediction":
             predictions[(got.group(3).lstrip("#"), got.group(4)[:10])] = r
         if colour == "red":
@@ -159,30 +339,150 @@ def check_stats(lines, since, until, slots):
         busy += r
         if kind == "pull request":
             pr_total.append(w + r)
-    capacity = slots * (until - since).total_seconds()
+    extra = sum(helper_slots.values())
+    capacity = (slots + quick_slots + extra) * (until - since).total_seconds()
     hits = [k for k in predictions if k in used]
+    if extra or set(hosts) - {HOME}:
+        own = {HOME: slots + quick_slots}
+        own.update(helper_slots)
+        for name in own:
+            hosts.setdefault(name, {"runs": 0, "red": 0, "conflict": 0,
+                                    "seconds": 0, "waited": [], "ran": []})
+        by_host_out = {
+            name: dict(got, slots=own.get(name), waited=summary(
+                got["waited"]), ran=summary(got["ran"]),
+                busy_share=tier_busy(got["seconds"], own.get(name) or 0,
+                                     since, until))
+            for name, got in sorted(hosts.items())}
+    else:
+        by_host_out = None
     return {"runs": dict(runs), "red": dict(red), "matched": matched,
             "predictions": {
                 "run": len(predictions), "used": len(hits),
                 "seconds": sum(predictions.values()),
                 "unused_seconds": sum(v for k, v in predictions.items()
                                       if k not in used)},
+            "retried": {"run": retried, "green": retried_green},
+            "stopped_spent": spent,
+            "stopped_lost": lost if lost["stops"] else None,
             "waited": summary(waited), "ran": summary(ran),
             "pull_request_seen_to_verdict": summary(pr_total),
-            "slots": slots, "busy_seconds": busy,
-            "busy_share": round(busy / capacity, 3) if capacity else None}
+            "slots": slots, "quick_slots": quick_slots,
+            "helper_slots": helper_slots or None, "hosts": by_host_out,
+            "busy_seconds": busy,
+            "busy_share": round(busy / capacity, 3) if capacity else None,
+            "tiers": {name: dict(got, waited=summary(got["waited"]),
+                                 ran=summary(got["ran"]),
+                                 busy_share=tier_busy(
+                                     got["seconds"],
+                                     quick_slots + extra if name == "quick"
+                                     else slots + (0 if quick_slots
+                                                   else extra),
+                                     since, until))
+                      for name, got in sorted(tiers.items())} or None}
+
+
+def hosts_text(hosts):
+    """The report's lines for each host's runs (agent-forge #703), or
+    none without helpers."""
+    if not hosts:
+        return []
+    lines = ["  by host:"]
+    for name, got in sorted(hosts.items(), key=lambda kv: kv[0] != HOME):
+        lines.append("    %s: %d run%s, %d red%s; %.1f slot-hours%s; "
+                     "waited for a slot: %s" % (
+                         name, got["runs"], "" if got["runs"] == 1 else "s",
+                         got["red"],
+                         ", %d red at once for a conflict" % got["conflict"]
+                         if got.get("conflict") else "",
+                         got["seconds"] / 3600,
+                         " (%.0f%% of its %d slots)" % (
+                             100 * got["busy_share"], got["slots"])
+                         if got.get("busy_share") is not None else "",
+                         spread(got["waited"])))
+    return lines
+
+
+def tier_busy(seconds, tier_slots, since, until):
+    """A tier's run time over its own slots times the window; None
+    without slots or a window."""
+    capacity = tier_slots * (until - since).total_seconds()
+    return round(seconds / capacity, 3) if capacity > 0 else None
+
+
+def train_used(batch_lines, results):
+    """The predictions a train or batch merged on, as (pull request,
+    sha[:10]): for each line of the Merger's batches.jsonl whose top
+    was green and which merged something, the build check's runs of
+    that top tree that were predictions (`ahead`) and green. A train
+    merges on its top's green without a COVERED line, so verdicts.log
+    alone can't tell those runs were used."""
+    tops = set()
+    for line in batch_lines:
+        try:
+            got = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(got, dict) and got.get("green") is True \
+                and isinstance(got.get("merged"), int) \
+                and got["merged"] > 0 and isinstance(got.get("top"), str):
+            tops.add(got["top"])
+    used = set()
+    for sha, run in (results or {}).items():
+        if isinstance(run, dict) and run.get("ahead") \
+                and run.get("ok") is True and run.get("tree") in tops \
+                and run.get("pr") is not None:
+            used.add((str(run["pr"]), sha[:10]))
+    return used
+
+
+def red_train_tops_per_merge(check, queue):
+    """designs/0055: red predictions (a train's or batch's top) over the
+    merges in the window; None without a merge."""
+    merges = queue.get("merges", 0)
+    if not merges:
+        return None
+    return round((check.get("red") or {}).get("prediction", 0) / merges, 3)
+
+
+def tiers_text(tiers):
+    """The report's lines for the two tiers (designs/0055), or none."""
+    lines = []
+    for name in TIER_NAMES:
+        got = (tiers or {}).get(name)
+        if not got:
+            continue
+        busy = got.get("busy_share")
+        lines.append("  %s runs: %d, %d red; %.1f slot-hours%s; waited for "
+                     "a slot: %s" % (name, got["runs"], got["red"],
+                                     got["seconds"] / 3600,
+                                     "" if busy is None else
+                                     " (%.0f%% of its slots)" % (100 * busy),
+                                     spread(got["waited"])))
+    return lines
 
 
 def queue_stats(records, since, until):
     """Merges, queue times and hand-backs from merger.jsonl's records."""
     entered, previous = {}, set()
-    merges, in_queue, handed = [], [], set()
+    merges, in_queue, handed, waiting = [], [], set(), set()
+    held, held_from = 0.0, None
+
+    def overlap(start, end):
+        return max(0.0, (min(end, until) - max(start, since))
+                   .total_seconds())
     for record in records:
         at = parse_time(record["at"])
         queue = set(record.get("queue") or [])
+        # From one tick to the next, the queue is as the first saw it.
+        if held_from is not None:
+            held += overlap(held_from, at)
+        held_from = at if queue else None
         for pr in queue - previous:
             entered[pr] = at
         previous = queue
+        if since <= at < until:
+            waiting |= queue
         for decision in record.get("decisions") or []:
             pr = decision.get("pr")
             action = decision.get("action")
@@ -195,13 +495,18 @@ def queue_stats(records, since, until):
             elif action == "HAND-BACK":
                 handed.add((pr, decision.get("head"),
                             cause_of(decision.get("reason") or "")))
+    if held_from is not None:
+        # The last tick held work: it held it to the window's end, or
+        # to when the Merger stopped ticking, which is no faster.
+        held += overlap(held_from, until)
     hours = collections.Counter(at.strftime("%Y-%m-%dT%H") for _, at in merges)
     causes = collections.Counter(c for _, _, c in handed)
     return {"merges": len(merges), "merged": [pr for pr, _ in merges],
             "merged_at": {pr: at for pr, at in merges},
             "per_hour": dict(sorted(hours.items())),
             "queue_to_merge": summary(in_queue),
-            "hand_backs": dict(causes)}
+            "hand_backs": dict(causes), "waiting": len(waiting),
+            "held_seconds": held}
 
 
 QUERY = """query($owner: String!, $name: String!) {
@@ -242,6 +547,138 @@ def fetch_merged(token, repo, numbers, call=github.api_call):
                         "merged": merged,
                         "approved": max(approvals) if approvals else None}
     return found
+
+
+# The runs API answers at most this many runs to one filtered query, so
+# a window with more is split until each part has fewer.
+RUNS_CAP = 1000
+SELF_HOSTED = "self-hosted"
+# What a private repository is billed per minute on each runner OS, as
+# multiples of a Linux minute. GitHub changes these; this is the one place.
+RUNNER_MULTIPLIERS = {"Linux": 1, "Windows": 2, "macOS": 10}
+
+
+def runner_os(job):
+    """The OS a hosted job ran on, from its runner labels: macOS,
+    Windows, else Linux."""
+    labels = [label.lower() for label in job.get("labels") or []]
+    if any(label.startswith("macos") for label in labels):
+        return "macOS"
+    if any(label.startswith("windows") for label in labels):
+        return "Windows"
+    return "Linux"
+
+
+def job_minutes(job):
+    """The billed minutes of one job, as GitHub bills them: its run time
+    rounded up to a whole minute; 0 when it never started (skipped, or
+    cancelled while queued) or its clock says it ended before it began.
+    None while it has no completion time (still running), which the
+    caller leaves out and counts apart."""
+    if not job.get("completed_at"):
+        return None
+    if not job.get("started_at"):
+        return 0
+    seconds = (parse_time(job["completed_at"])
+               - parse_time(job["started_at"])).total_seconds()
+    if seconds <= 0:
+        return 0
+    return int(-(-seconds // 60))
+
+
+def iso(when):
+    return when.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def fetch_runs(token, repo, since, until, call=github.api_call):
+    """Every workflow run created in [since, until), splitting the window
+    while a part holds RUNS_CAP or more runs (GitHub answers no more)."""
+    runs, page = [], 1
+    path = "/repos/%s/actions/runs?created=%s..%s&per_page=100" % (
+        repo, iso(since), iso(until - datetime.timedelta(seconds=1)))
+    while True:
+        status, body = github.rest(token, "GET", "%s&page=%d" % (path, page),
+                                   call=call)
+        if status != 200 or not isinstance(body, dict):
+            raise RuntimeError("GitHub answered %s for the runs: %s"
+                               % (status, json.dumps(body)[:200]))
+        if page == 1 and body.get("total_count", 0) >= RUNS_CAP \
+                and until - since > datetime.timedelta(minutes=1):
+            middle = since + (until - since) / 2
+            return (fetch_runs(token, repo, since, middle, call)
+                    + fetch_runs(token, repo, middle, until, call))
+        got = body.get("workflow_runs") or []
+        runs.extend(got)
+        if len(got) < 100:
+            return runs
+        page += 1
+
+
+def fetch_private(token, repo, call=github.api_call):
+    """Whether the repository is private, which decides whether its
+    minutes are billed."""
+    status, body = github.rest(token, "GET", "/repos/%s" % repo, call=call)
+    if status != 200 or not isinstance(body, dict) or "private" not in body:
+        raise RuntimeError("GitHub answered %s for the repository: %s"
+                           % (status, json.dumps(body)[:200]))
+    return bool(body["private"])
+
+
+def fetch_jobs(token, repo, run_id, call=github.api_call):
+    """Every job of every attempt of one run."""
+    jobs, page = [], 1
+    while True:
+        status, body = github.rest(
+            token, "GET", "/repos/%s/actions/runs/%s/jobs?filter=all"
+            "&per_page=100&page=%d" % (repo, run_id, page), call=call)
+        if status != 200 or not isinstance(body, dict):
+            raise RuntimeError("GitHub answered %s for run %s's jobs: %s"
+                               % (status, run_id, json.dumps(body)[:200]))
+        got = body.get("jobs") or []
+        jobs.extend(got)
+        if len(got) < 100:
+            return jobs
+        page += 1
+
+
+def actions_stats(runs, jobs_of, private=True):
+    """The minutes of `runs` (the runs API's records), whose jobs are
+    `jobs_of[run id]`. `weighted` is the total by RUNNER_MULTIPLIERS for
+    a `private` repository, and None for a public one."""
+    total = billed_jobs = running = self_hosted = weighted = 0
+    by = {k: collections.Counter() for k in (
+        "workflow", "job", "event", "conclusion", "attempt", "runner_os",
+        "triggered_by")}
+    for run in runs:
+        workflow = run.get("name") or "?"
+        who = ((run.get("triggering_actor") or run.get("actor") or {})
+               .get("login") or "?")
+        for job in jobs_of.get(run.get("id"), []):
+            minutes = job_minutes(job)
+            if minutes is None:
+                running += 1
+                continue
+            if SELF_HOSTED in (job.get("labels") or []):
+                self_hosted += 1
+                continue
+            billed_jobs += 1
+            total += minutes
+            system = runner_os(job)
+            by["runner_os"][system] += minutes
+            weighted += minutes * RUNNER_MULTIPLIERS[system]
+            by["workflow"][workflow] += minutes
+            by["job"]["%s / %s" % (workflow, job.get("name") or "?")] += \
+                minutes
+            by["event"][run.get("event") or "?"] += minutes
+            by["conclusion"][run.get("conclusion") or "unfinished"] += \
+                minutes
+            by["attempt"]["first" if (job.get("run_attempt") or 1) == 1
+                          else "rerun"] += minutes
+            by["triggered_by"][who] += minutes
+    return {"runs": len(runs), "jobs": billed_jobs, "minutes": total,
+            "weighted": weighted if private else None,
+            "still_running": running, "self_hosted": self_hosted,
+            "by": {k: dict(v.most_common()) for k, v in by.items()}}
 
 
 def union_seconds(spans, since, until):
@@ -353,7 +790,417 @@ def spread(s):
         seconds_text(s["max"]), s["n"])
 
 
-def report(name, since, until, check, queue, approval, authors):
+def actions_text(actions, top=10):
+    """The Actions section of the report."""
+    lines = ["", "GitHub Actions minutes (each job rounded up to a minute)",
+             "  %d min in %d jobs of %d runs; %d still running, left out; "
+             "%d self-hosted, not billed" % (
+                 actions["minutes"], actions["jobs"], actions["runs"],
+                 actions["still_running"], actions["self_hosted"])]
+    if actions.get("weighted") is not None:
+        lines.append("  weighted for a private repository's billing (%s): "
+                     "%d min" % (", ".join(
+                         "%s x%d" % kv for kv in RUNNER_MULTIPLIERS.items()
+                         if kv[1] != 1), actions["weighted"]))
+    for key, title in (("workflow", "by workflow"), ("job", "by job"),
+                       ("event", "by event"),
+                       ("conclusion", "by run conclusion"),
+                       ("attempt", "by attempt"),
+                       ("runner_os", "by runner OS"),
+                       ("triggered_by", "by who triggered the run")):
+        parts = list(actions["by"][key].items())
+        more = len(parts) - top
+        lines.append("  %s: %s%s" % (title, ", ".join(
+            "%s %d" % kv for kv in parts[:top]) or "none",
+            "; %d more" % more if more > 0 else ""))
+    return lines
+
+
+def main_cpu_stats(results, since, until):
+    """{"total": summary, "steps": {step: summary}} of the CPU seconds
+    of the default branch's runs that finished in the window, from the
+    check's `results` (state.json): each run's sum over its steps, and
+    each step's. A run without `step_cpu` (from before v0.4.44) is left
+    out."""
+    totals, steps = [], collections.defaultdict(list)
+    for result in (results or {}).values():
+        if not isinstance(result, dict) or not result.get("main"):
+            continue
+        cpu = result.get("step_cpu")
+        if not isinstance(cpu, dict) or not cpu:
+            continue
+        try:
+            when = parse_time(result["finished"])
+        except (KeyError, TypeError, ValueError, AttributeError):
+            continue
+        if not since <= when < until:
+            continue
+        values = {k: v for k, v in cpu.items()
+                  if isinstance(v, (int, float))}
+        totals.append(round(sum(values.values()), 2))
+        for step, value in values.items():
+            steps[step].append(value)
+    return {"total": summary(totals),
+            "steps": {k: summary(v) for k, v in sorted(steps.items())}}
+
+
+def all_cpu_stats(results, since, until):
+    """{"seconds": total, "runs": n}: the CPU seconds over all steps of
+    every run that finished in the window, of every kind, from the
+    check's `results`. A run without `step_cpu` is left out."""
+    seconds, runs = 0.0, 0
+    helpers = {}
+    for result in (results or {}).values():
+        if not isinstance(result, dict):
+            continue
+        cpu = result.get("step_cpu")
+        if not isinstance(cpu, dict) or not cpu:
+            continue
+        try:
+            when = parse_time(result["finished"])
+        except (KeyError, TypeError, ValueError, AttributeError):
+            continue
+        if not since <= when < until:
+            continue
+        got = sum(v for v in cpu.values()
+                  if isinstance(v, (int, float)) and not isinstance(v, bool))
+        seconds += got
+        runs += 1
+        if isinstance(result.get("helper"), str):
+            # A helper's record, taken here (agent-forge #703).
+            mine = helpers.setdefault(result["helper"],
+                                      {"seconds": 0.0, "runs": 0})
+            mine["seconds"] += got
+            mine["runs"] += 1
+    return {"seconds": round(seconds, 2), "runs": runs,
+            **({"helpers": {k: dict(v, seconds=round(v["seconds"], 2))
+                            for k, v in sorted(helpers.items())}}
+               if helpers else {})}
+
+
+def step_log(pr_dir, result, step):
+    """The lines of one run's step log (gzipped or not), [] without one
+    or for a `logs` or step name that would leave the state directory.
+    agent-forge #715: a gzipped log that a run is still writing (empty
+    or cut short) counts as unread too, not as a crash."""
+    logs = result.get("logs")
+    if not isinstance(logs, str) or not logs or os.path.isabs(logs) \
+            or ".." in logs.split("/") or not isinstance(step, str) \
+            or "/" in step or step in ("", ".", ".."):
+        return []
+    path = os.path.join(pr_dir, logs, step + ".log")
+    for name, opener in ((path + ".gz", gzip.open), (path, open)):
+        try:
+            with opener(name, "rt", errors="replace") as handle:
+                return handle.readlines()
+        except FileNotFoundError:
+            continue
+        except (OSError, EOFError, zlib.error):
+            return []
+    return []
+
+
+def step_parts(pr_dir, result, step, pattern):
+    """agent-forge #548: {part: (wall, cpu)} from the part lines of one
+    run's step log (`stats.part_line`), {} without one. A part said more
+    than once counts its last line."""
+    parts = {}
+    for line in step_log(pr_dir, result, step):
+        found = pattern.search(line)
+        if not found:
+            continue
+        try:
+            parts[found.group("part")] = (
+                float(found.group("wall")), float(found.group("cpu")))
+        except (TypeError, ValueError):
+            continue
+    return parts
+
+
+SELECTED = re.compile(r"\bselected (?:(\d+) of (\d+) \(\d+%\)|all: )")
+
+
+def units_selected_stats(results, since, until, pr_dir):
+    """designs/0065: what `forge-units select --why` chose on the runs
+    that finished in the window, from the `selected N of M (P%)` line
+    it leaves in a step's log. A run whose steps hold none (a train, the
+    default branch) is not counted. A step's last line counts, and a
+    run's steps add up, so a run that selects from two tables counts
+    both. A `selected all: <why>` line (a head that changed what every
+    unit reads) is a run at 100%, counted in `all` and in the share,
+    but its units, not printed, are in neither `selected` nor `of`.
+    {"runs", "all", "selected", "of", "share": summary of each run's
+    percentage}."""
+    shares, chosen, total, everything = [], 0, 0, 0
+    for result in (results or {}).values():
+        if not isinstance(result, dict):
+            continue
+        try:
+            when = parse_time(result["finished"])
+        except (KeyError, TypeError, ValueError, AttributeError):
+            continue
+        if not since <= when < until:
+            continue
+        steps = set()
+        for key in ("step_seconds", "step_cpu"):
+            if isinstance(result.get(key), dict):
+                steps.update(result[key])
+        got, of, whole = 0, 0, False
+        for step in sorted(steps):
+            last = None
+            for line in step_log(pr_dir, result, step):
+                found = SELECTED.search(line)
+                if found:
+                    last = found
+            if last and last.group(2) is None:
+                whole = True
+            elif last:
+                got += int(last.group(1))
+                of += int(last.group(2))
+        if whole:
+            everything += 1
+            shares.append(100.0)
+        elif of:
+            shares.append(round(100 * got / of, 1))
+            chosen += got
+            total += of
+    return {"runs": len(shares), "all": everything, "selected": chosen,
+            "of": total, "share": summary(shares)}
+
+
+def units_selected_text(units):
+    """The report's line for test units selected, or None when no run
+    left a `selected` line."""
+    if not units or not units["runs"]:
+        return None
+    share = units["share"]
+    some = units["runs"] - units["all"]
+    said = []
+    if some:
+        said.append("%d of %d on %d (%.0f%%)" % (
+            units["selected"], units["of"], some,
+            100 * units["selected"] / units["of"]))
+    if units["all"]:
+        said.append("all on %d" % units["all"])
+    return ("  test units selected: %s; per run median %.0f%%, p90 %.0f%%"
+            % (", ".join(said), share["median"], share["p90"]))
+
+
+def quick_cpu_stats(results, since, until, pr_dir=None, part_line=None):
+    """designs/0055: summary of each quick run's CPU seconds over its
+    steps, for the quick runs (`tier` "quick") that finished in the
+    window. A run without `step_cpu` is left out. `steps` is each
+    step's own summary, of its CPU seconds (`step_cpu`) and, as
+    `steps_wall`, of its wall seconds (`step_seconds`), for stats_watch's
+    `step` on quick_run_cpu and quick_run.
+
+    With `part_line` (`stats.part_line`, agent-forge #548), the parts a
+    step's log says it ran: `steps_parts[step][part]`, a summary of
+    their CPU seconds, and `steps_parts_wall` of their wall seconds."""
+    pattern = re.compile(part_line) if part_line and pr_dir else None
+    parts = collections.defaultdict(lambda: collections.defaultdict(list))
+    part_walls = collections.defaultdict(
+        lambda: collections.defaultdict(list))
+    took = []
+    steps, walls = collections.defaultdict(list), collections.defaultdict(
+        list)
+    for result in (results or {}).values():
+        if not isinstance(result, dict) or result.get("tier") != "quick":
+            continue
+        cpu = result.get("step_cpu")
+        if not isinstance(cpu, dict) or not cpu:
+            continue
+        try:
+            when = parse_time(result["finished"])
+        except (KeyError, TypeError, ValueError, AttributeError):
+            continue
+        if since <= when < until:
+            values = {k: v for k, v in cpu.items()
+                      if isinstance(v, (int, float))
+                      and not isinstance(v, bool)}
+            took.append(round(sum(values.values()), 2))
+            for step, value in values.items():
+                steps[step].append(value)
+            wall = result.get("step_seconds")
+            for step, value in (wall.items() if isinstance(wall, dict)
+                                else ()):
+                if isinstance(value, (int, float)) and not isinstance(
+                        value, bool):
+                    walls[step].append(value)
+            for step in (values if pattern else ()):
+                for part, (wall, cpu_s) in step_parts(
+                        pr_dir, result, step, pattern).items():
+                    parts[step][part].append(cpu_s)
+                    part_walls[step][part].append(wall)
+    got = summary(took)
+    got["steps"] = {k: summary(v) for k, v in sorted(steps.items())}
+    got["steps_wall"] = {k: summary(v) for k, v in sorted(walls.items())}
+    if pattern:
+        got["steps_parts"] = {
+            step: {k: summary(v) for k, v in sorted(got_parts.items())}
+            for step, got_parts in sorted(parts.items())}
+        got["steps_parts_wall"] = {
+            step: {k: summary(v) for k, v in sorted(got_parts.items())}
+            for step, got_parts in sorted(part_walls.items())}
+    return got
+
+
+def scoped_stats(results, since, until):
+    """{"runs": summary, "seconds": total} of the scoped steps' time
+    (designs/0048: each verdict's `scoped_seconds`) over the runs that
+    finished in the window and ran one."""
+    took = []
+    for result in (results or {}).values():
+        if not isinstance(result, dict):
+            continue
+        seconds = result.get("scoped_seconds")
+        if not isinstance(seconds, (int, float)) or isinstance(
+                seconds, bool) or seconds <= 0:
+            continue
+        try:
+            when = parse_time(result["finished"])
+        except (KeyError, TypeError, ValueError, AttributeError):
+            continue
+        if since <= when < until:
+            took.append(seconds)
+    return {"runs": summary(took), "seconds": sum(took)}
+
+
+def red_steps_stats(results, since, until):
+    """agent-forge #687: by tier ("quick", "full"), the red runs that
+    finished in the window and say where they went red (`red_at`):
+    `runs`, `before` and `after` (summaries of the seconds into the run
+    its first failed step failed, and the seconds it went on after
+    that), and `steps`, the same by that step. None when no red run
+    says."""
+    got = {}
+    for result in (results or {}).values():
+        if not isinstance(result, dict) or result.get("ok"):
+            continue
+        red = result.get("red_at")
+        if not isinstance(red, dict) or not isinstance(
+                red.get("step"), str):
+            continue
+        before, after = red.get("before"), red.get("after")
+        if not all(isinstance(v, (int, float)) and not isinstance(v, bool)
+                   for v in (before, after)):
+            continue
+        try:
+            when = parse_time(result["finished"])
+        except (KeyError, TypeError, ValueError, AttributeError):
+            continue
+        if not since <= when < until:
+            continue
+        tier = "quick" if result.get("tier") == "quick" else "full"
+        into = got.setdefault(tier, {"before": [], "after": [],
+                                     "steps": {}})
+        into["before"].append(before)
+        into["after"].append(after)
+        step = into["steps"].setdefault(red["step"],
+                                        {"before": [], "after": []})
+        step["before"].append(before)
+        step["after"].append(after)
+    if not got:
+        return None
+    return {tier: {"runs": len(v["before"]), "before": summary(v["before"]),
+                   "after": summary(v["after"]),
+                   "steps": {name: {"runs": len(s["before"]),
+                                    "before": summary(s["before"]),
+                                    "after": summary(s["after"])}
+                             for name, s in sorted(
+                                 v["steps"].items(),
+                                 key=lambda kv: (-len(kv[1]["before"]),
+                                                 kv[0]))}}
+            for tier, v in sorted(got.items())}
+
+
+def red_steps_text(red_steps, top=6):
+    """The report's lines for where red runs went red (agent-forge
+    #687), a tier a line, its most frequent first failed steps first."""
+    lines = []
+    for tier in TIER_NAMES:
+        got = (red_steps or {}).get(tier)
+        if not got:
+            continue
+        steps = ", ".join(
+            "%s %d (median %s in, %s after)" % (
+                name, s["runs"], seconds_text(s["before"]["median"]),
+                seconds_text(s["after"]["median"]))
+            for name, s in list(got["steps"].items())[:top])
+        lines.append("  %s reds' first failed step: %d runs, failed "
+                     "median %s in, then median %s after it; %s" % (
+                         tier, got["runs"],
+                         seconds_text(got["before"]["median"]),
+                         seconds_text(got["after"]["median"]), steps))
+    return lines
+
+
+def scoped_text(scoped):
+    """The report's line for the scoped steps, or None when none ran."""
+    runs = scoped["runs"]
+    if not runs["n"]:
+        return None
+    return ("  scoped steps: ran on %d runs, %.1f slot-hours; per run "
+            "median %.0f s, p90 %.0f s" % (
+                runs["n"], scoped["seconds"] / 3600, runs["median"],
+                runs["p90"]))
+
+
+def read_results(pr_dir):
+    """The build check's `results` from its state.json, or {}."""
+    try:
+        with open(os.path.join(pr_dir, "state.json")) as handle:
+            saved = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    results = saved.get("results") if isinstance(saved, dict) else None
+    return results if isinstance(results, dict) else {}
+
+
+def cpu_text(cpu, top=3):
+    """The report's line for the default branch's CPU."""
+    total = cpu["total"]
+    if not total["n"]:
+        return "  default branch's runs, CPU: none in the window"
+    heavy = sorted(cpu["steps"].items(),
+                   key=lambda kv: -(kv[1]["median"] or 0))[:top]
+    return ("  default branch's runs, CPU: median %.0f s, p90 %.0f s (%d)"
+            "; heaviest steps by median: %s" % (
+                total["median"], total["p90"], total["n"], ", ".join(
+                    "%s %.0f s" % (k, v["median"]) for k, v in heavy)))
+
+
+def nightly_stats(project, until, environ):
+    """{"red_hours": ...} from forge-nightly's state: 0 while the newest
+    nightly it judged is green, else the hours from `red_since` (the end
+    of the last green one) to `until`; None without a `nightly` section
+    or a judged nightly."""
+    if "nightly" not in project.data:
+        return None
+    saved = nightly_state(project, environ)
+    if saved.get("newest") == "green":
+        return {"red_hours": 0}
+    if saved.get("newest") != "red":
+        return {"red_hours": None}
+    try:
+        since = parse_time(saved["red_since"])
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return {"red_hours": None}
+    return {"red_hours": round(max(0.0, (until - since).total_seconds()
+                                   / 3600), 1)}
+
+
+def nightly_state(project, environ):
+    try:
+        with open(nightly.path(project.name, environ)) as handle:
+            saved = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    return saved if isinstance(saved, dict) else {}
+
+
+def report(name, since, until, check, queue, approval, authors,
+           actions=None, night=None):
     hours = (until - since).total_seconds() / 3600
     lines = ["forge-stats: %s, %s to %s (%.1f h)"
              % (name, stamp(since), stamp(until), hours), "",
@@ -373,17 +1220,73 @@ def report(name, since, until, check, queue, approval, authors):
                  + spread(check["pull_request_seen_to_verdict"]))
     pred = check["predictions"]
     if pred["run"]:
-        lines.append("  predictions: %d run, %d used by a later head; "
-                     "%.1f slot-hours, %.1f of them on ones never used"
+        lines.append("  predictions: %d run, %d used (by a later head, a "
+                     "batch or a train); %.1f slot-hours, %.1f of them on "
+                     "ones never used"
                      % (pred["run"], pred["used"], pred["seconds"] / 3600,
                         pred["unused_seconds"] / 3600))
+    again = check.get("retried") or {}
+    if again.get("run"):
+        lines.append("  red predictions whose red steps ran again: %d, "
+                     "green the second time: %d"
+                     % (again["run"], again["green"]))
+    if check.get("stopped_spent"):
+        lines.append("  predictions stopped once the Merger no longer "
+                     "predicted them: %d" % check["stopped_spent"])
+    lost = check.get("stopped_lost")
+    if lost:
+        lines.append("  train tops stopped as their trains changed: %d, "
+                     "%.1f slot-hours lost (%s)" % (
+                         lost["stops"], lost["seconds"] / 3600, ", ".join(
+                             "%s %.1f h" % (cause, seconds / 3600)
+                             for cause, seconds in sorted(
+                                 lost["by_cause"].items()))))
+        for day, got in sorted(lost["by_day"].items()):
+            lines.append("    %s: %d stopped, %d s lost" % (
+                day, got["stops"], got["seconds"]))
     if check["busy_share"] is not None:
-        lines.append("  slots busy: %.0f%% of %d slots (%.1f slot-hours)"
-                     % (100 * check["busy_share"], check["slots"],
+        quick = check.get("quick_slots") or 0
+        extra = sum((check.get("helper_slots") or {}).values())
+        lines.append("  slots busy: %.0f%% of %d slots%s (%.1f slot-hours)"
+                     % (100 * check["busy_share"],
+                        check["slots"] + quick + extra,
+                        " (%s)" % "; ".join(filter(None, (
+                            "%d quick" % (quick + extra) if quick else "",
+                            "%d on helpers" % extra if extra else "")))
+                        if quick or extra else "",
                         check["busy_seconds"] / 3600))
+    lines += hosts_text(check.get("hosts"))
+    if check.get("main_cpu") is not None:
+        lines.append(cpu_text(check["main_cpu"]))
+    if check.get("cpu_all") is not None and check["cpu_all"]["runs"]:
+        helpers = check["cpu_all"].get("helpers") or {}
+        lines.append("  every run's CPU: %.1f CPU-hours in %d runs%s%s" % (
+            check["cpu_all"]["seconds"] / 3600, check["cpu_all"]["runs"],
+            " (%s)" % ", ".join(
+                "%.1f in %d on %s" % (got["seconds"] / 3600, got["runs"],
+                                      name)
+                for name, got in sorted(helpers.items()))
+            if helpers else "",
+            "; %.1f CPU-hours a merge" % (
+                check["cpu_all"]["seconds"] / 3600 / queue["merges"])
+            if queue.get("merges") else ""))
+    if check.get("scoped") is not None and scoped_text(check["scoped"]):
+        lines.append(scoped_text(check["scoped"]))
+    if units_selected_text(check.get("units_selected")):
+        lines.append(units_selected_text(check["units_selected"]))
+    lines += tiers_text(check.get("tiers"))
+    lines += red_steps_text(check.get("red_steps"))
+    if check.get("red_train_tops_per_merge") is not None:
+        lines.append("  red train tops per merge: %.2f (%d red)" % (
+            check["red_train_tops_per_merge"],
+            (check.get("red") or {}).get("prediction", 0)))
     lines += ["", "Merge queue"]
-    lines.append("  merges: %d (%.1f an hour)"
-                 % (queue["merges"], queue["merges"] / hours if hours else 0))
+    held = queue["held_seconds"] / 3600
+    lines.append("  merges: %d (%.1f an hour; %s)"
+                 % (queue["merges"], queue["merges"] / hours if hours else 0,
+                    "%.1f an hour over the %.1f h the queue held work"
+                    % (queue["merges"] / held, held) if held
+                    else "the queue never held work"))
     if queue["per_hour"]:
         lines.append("  per hour: " + " ".join(
             "%s:%d" % (h[-2:], n) for h, n in queue["per_hour"].items()))
@@ -406,6 +1309,13 @@ def report(name, since, until, check, queue, approval, authors):
                 spread(s["approval_to_merge"]),
                 s["hours_with_approved_work_waiting"],
                 "" if idle is None else ", %.1f h idle" % idle))
+    if night is not None:
+        hours = night.get("red_hours")
+        lines += ["", "Nightly", "  " + (
+            "not judged yet" if hours is None else "green" if not hours
+            else "red for %.1f h since the last green one ended" % hours)]
+    if actions is not None:
+        lines += actions_text(actions)
     return "\n".join(lines)
 
 
@@ -417,6 +1327,32 @@ def jsonable(value):
     if isinstance(value, (list, tuple)):
         return [jsonable(v) for v in value]
     return value
+
+
+def stats_numbers(check, queue, since, until, now):
+    """The window's figures as the numbers-only file's names (#621)."""
+    def part(fig, key):
+        return (fig or {}).get(key)
+    got = {"generated": int(now.timestamp()),
+           "since": int(since.timestamp()), "until": int(until.timestamp()),
+           "merges": queue.get("merges"), "waiting": queue.get("waiting"),
+           "held_seconds": queue.get("held_seconds"),
+           "hand_backs": sum((queue.get("hand_backs") or {}).values()),
+           "queue_to_merge_median_seconds":
+               part(queue.get("queue_to_merge"), "median"),
+           "queue_to_merge_p90_seconds":
+               part(queue.get("queue_to_merge"), "p90"),
+           "check_runs": sum(n for kind, n in (check.get("runs") or {})
+                             .items() if kind != "conflict"),
+           "check_conflicts": (check.get("runs") or {}).get("conflict", 0),
+           "check_red": sum((check.get("red") or {}).values()),
+           "check_waited_median_seconds": part(check.get("waited"), "median"),
+           "check_waited_p90_seconds": part(check.get("waited"), "p90"),
+           "check_ran_median_seconds": part(check.get("ran"), "median"),
+           "check_ran_p90_seconds": part(check.get("ran"), "p90"),
+           "busy_share": check.get("busy_share"),
+           "slots": check.get("slots"), "quick_slots": check.get("quick_slots")}
+    return {k: v if numbers.is_number(v) else None for k, v in got.items()}
 
 
 def main(argv=None, out=print, environ=None, now=None,
@@ -433,9 +1369,16 @@ def main(argv=None, out=print, environ=None, now=None,
         "FORGE_CRON_CHECKOUT"), help="where the configuration is found "
         "(default $FORGE_CRON_CHECKOUT, else the current directory)")
     parser.add_argument("--no-github", action="store_true",
-                        help="leave out approval to merge and the authors")
+                        help="leave out approval to merge, the authors "
+                        "and the Actions minutes")
+    parser.add_argument("--actions", action="store_true",
+                        help="add the GitHub Actions minutes of the runs "
+                        "created in the window")
     parser.add_argument("--json", action="store_true",
                         help="the figures as JSON")
+    parser.add_argument("--numbers-out", nargs="?", const="", metavar="FILE",
+                        help="also write the numbers-only file (#621); "
+                        "with no FILE, at <state dir>/stats/numbers.json")
     args = parser.parse_args(argv)
     try:
         project = config.load(None, environ, cwd=os.path.expanduser(
@@ -451,6 +1394,9 @@ def main(argv=None, out=print, environ=None, now=None,
     # The fast lane is left out: it runs only cheap heads, so counting
     # it would hide ordinary slots that are full.
     slots = checks.get("slots", DEFAULT_SLOTS)
+    quick = checks.get("quick")
+    quick_slots = (quick.get("slots", DEFAULT_QUICK_SLOTS)
+                   if isinstance(quick, dict) else 0)
     pr_dir = locks.state_dir(project.name, "pr-check", environ)
     merger_dir = locks.state_dir(project.name, "merger", environ)
     verdicts = read_lines(os.path.join(pr_dir, "verdicts.log"))
@@ -460,17 +1406,32 @@ def main(argv=None, out=print, environ=None, now=None,
             records.append(json.loads(line))
         except ValueError:
             continue
-    if not verdicts and not records:
+    want_actions = args.actions and not args.no_github
+    if not verdicts and not records and not want_actions:
         out("NO-RECORDS: nothing in %s or %s" % (pr_dir, merger_dir))
         return 2
-    check = check_stats(verdicts, since, until, slots)
+    results = read_results(pr_dir)
+    check = check_stats(verdicts, since, until, slots, quick_slots,
+                        train_used(read_lines(os.path.join(
+                            merger_dir, "batches.jsonl")), results),
+                        helper_slots(checks, slots))
+    check["main_cpu"] = main_cpu_stats(results, since, until)
+    check["cpu_all"] = all_cpu_stats(results, since, until)
+    check["quick_cpu"] = quick_cpu_stats(
+        results, since, until, pr_dir,
+        project.section("stats").get("part_line"))
+    check["scoped"] = scoped_stats(results, since, until)
+    check["red_steps"] = red_steps_stats(results, since, until)
+    check["units_selected"] = units_selected_stats(
+        results, since, until, pr_dir)
     queue = queue_stats(records, since, until)
+    check["red_train_tops_per_merge"] = red_train_tops_per_merge(check, queue)
     approval, authors = None, {}
     presence = read_lines(os.path.join(
         locks.state_dir(project.name, "router", environ), "presence.jsonl"))
     idle = None
     if presence:
-        sessions = {project.session_name(a): a for a in project.agents}
+        sessions = project.by_session()
         idle = {}
         for name, spans in idle_spans(presence, until).items():
             idle.setdefault(sessions.get(name, name), []).extend(spans)
@@ -480,16 +1441,34 @@ def main(argv=None, out=print, environ=None, now=None,
         approval, authors = author_stats(
             merged, since, until,
             lambda login: project.by_login(login) or login, idle)
+    actions = None
+    if want_actions:
+        token = token or github.read_token(project, environ)
+        runs = fetch_runs(token, project.repo, since, until, call)
+        actions = actions_stats(runs, {
+            run["id"]: fetch_jobs(token, project.repo, run["id"], call)
+            for run in runs}, fetch_private(token, project.repo, call))
+    night = nightly_stats(project, until, environ)
     if args.json:
         out(json.dumps(jsonable({
             "project": project.name, "since": since, "until": until,
             "check": check,
             "queue": {k: v for k, v in queue.items() if k != "merged_at"},
-            "approval_to_merge": approval, "authors": authors}),
+            "approval_to_merge": approval, "authors": authors,
+            "actions": actions, "nightly": night}),
             indent=1, sort_keys=True))
     else:
         out(report(project.name, since, until, check, queue, approval,
-                   authors))
+                   authors, actions, night))
+    if args.numbers_out is not None:
+        target = args.numbers_out or numbers.path(
+            os.path.dirname(pr_dir), "stats")
+        try:
+            numbers.write(target, stats_numbers(check, queue, since, until,
+                                                now), numbers.STATS_FIELDS)
+        except (numbers.NumbersError, OSError) as error:
+            out("NUMBERS: %s not written: %s" % (target, error))
+            return 1
     return 0
 
 

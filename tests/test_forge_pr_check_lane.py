@@ -6,7 +6,9 @@ lacks the head shows that its steps can be worked out without a
 worktree.
 """
 
+import contextlib
 import datetime
+import io
 import os
 import pathlib
 import subprocess
@@ -130,6 +132,45 @@ class Names(unittest.TestCase):
                 mock.patch.object(pc.subprocess, "Popen") as popen:
             pc.spawn_worker(state_dir, SHA_A, 7)
         self.assertEqual(popen.call_args.kwargs["pass_fds"], ())
+
+    def test_the_worker_gets_a_scope_of_its_own(self):
+        # agent-forge #607: a tick run by the webhook receiver put its
+        # workers in the receiver's cgroup, and the receiver's own restart
+        # on a config change then killed every running check silently.
+        with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": "/run/user/9"}):
+            prefix, env = pc.worker_scope(
+                pc.QUICK_SLOT + 2, SHA_A, which=lambda name: "/usr/bin/x",
+                exists=lambda path: path == "/run/user/9/systemd/private")
+        self.assertEqual(prefix[:5], ["systemd-run", "--user", "--scope",
+                                      "--quiet", "--collect"])
+        self.assertEqual(prefix[-1], "--")
+        unit = [a for a in prefix if a.startswith("--unit=")][0]
+        self.assertTrue(unit.startswith(
+            "--unit=forgeworker-%d-%s-" % (pc.QUICK_SLOT + 2, SHA_A[:8])))
+        self.assertEqual(env["XDG_RUNTIME_DIR"], "/run/user/9")
+
+    def test_without_a_user_manager_the_worker_is_a_plain_child(self):
+        for which, exists in ((lambda name: None, lambda path: True),
+                              (lambda name: "/usr/bin/x", lambda path: False)):
+            self.assertEqual(pc.worker_scope(2, SHA_A, which=which,
+                                             exists=exists), ([], None))
+        with mock.patch.dict(os.environ,
+                             {"FORGE_PR_CHECK_WORKER_SCOPE": "off"}):
+            self.assertEqual(pc.worker_scope(
+                2, SHA_A, which=lambda name: "/usr/bin/x",
+                exists=lambda path: True), ([], None))
+
+    def test_spawn_puts_the_scope_before_the_worker(self):
+        with tempfile.TemporaryDirectory() as state_dir, \
+                mock.patch.object(pc, "worker_scope",
+                                  return_value=(["S", "--"], {"E": "1"})), \
+                mock.patch.object(pc.subprocess, "Popen") as popen:
+            pc.spawn_worker(state_dir, SHA_A, 7, slot=2)
+        argv = popen.call_args[0][0]
+        self.assertEqual(argv[:2], ["S", "--"])
+        self.assertIn("--worker", argv)
+        self.assertEqual(popen.call_args.kwargs["env"], {"E": "1"})
+
 
 class StepCosts(unittest.TestCase):
 
@@ -362,9 +403,9 @@ class Tick(StateCase):
         self.assertEqual(self.spawned[0][1:5], (SHA_B, 8, False, pc.LANE))
 
 
-class Estimate(StateCase):
-    """lane_steps and estimate with real git: the head is only in the
-    origin, as a pull request's ref, until the checkout fetches it."""
+class GitHeads(StateCase):
+    """A real origin and cron checkout: the head is only in the origin,
+    as a pull request's ref, until the checkout fetches it."""
 
     def setUp(self):
         super().setUp()
@@ -410,6 +451,10 @@ class Estimate(StateCase):
             ["git", "-C", self.checkout, "cat-file", "-e", sha + "^{commit}"],
             capture_output=True).returncode == 0
 
+
+class Estimate(GitHeads):
+    """lane_steps and estimate with real git."""
+
     def test_the_head_is_fetched_and_its_steps_worked_out(self):
         head = self.pull_request({"README": "changed"})
         self.assertFalse(self.has(head))
@@ -442,10 +487,18 @@ class Estimate(StateCase):
         self.assertFalse([c for c in run.calls if "fetch" in c["args"]])
 
     def test_a_fetch_that_fails_works_nothing_out(self):
-        head = self.pull_request({"README": "changed"})
-        got = pc.lane_steps(self.checkout, head, 99, self.state_dir)
+        self.pull_request({"README": "changed"})
+        got = pc.lane_steps(self.checkout, "e" * 40, 99, self.state_dir)
         self.assertTrue(got["every"].startswith(
             "could not fetch pull/99/head"))
+
+    def test_a_missing_head_ref_is_fetched_by_its_sha(self):
+        # agent-forge #716: no refs/pull/99/head, but the head is
+        # reachable, and GitHub serves it by its sha.
+        head = self.pull_request({"README": "changed"})
+        with contextlib.redirect_stderr(io.StringIO()):
+            got = pc.lane_steps(self.checkout, head, 99, self.state_dir)
+        self.assertNotIn("every", got)
 
     def test_a_head_that_moved_works_nothing_out(self):
         self.pull_request({"README": "changed"})
@@ -480,6 +533,80 @@ class Estimate(StateCase):
         run = FakeRun()
         pc.estimate(self.state_dir, self.checkout, busy={SHA_A}, run=run)
         self.assertEqual(run.calls, [])
+
+
+class WithoutDepends(GitHeads):
+    """agent-forge #261: without checks.depends, a head's chosen steps
+    are every step that applies, scoped steps by their scope."""
+
+    def setUp(self):
+        super().setUp()
+        patch = mock.patch.object(pc, "DEPENDS", False)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_every_step_that_applies_is_chosen(self):
+        head = self.pull_request({"README": "changed"})
+        got = pc.lane_steps(self.checkout, head, 7, self.state_dir)
+        self.assertEqual(sorted(got["ran"]), ["code", "docs"])
+        self.assertNotIn("every", got)
+
+    def test_a_step_applies_as_its_only_if_says(self):
+        head = self.pull_request({"web/package.json": "{}"})
+        got = pc.lane_steps(self.checkout, head, 7, self.state_dir)
+        self.assertEqual(sorted(got["ran"]), ["code", "docs", "web"])
+
+    def test_a_fetch_that_fails_still_works_nothing_out(self):
+        self.pull_request({"README": "changed"})
+        got = pc.lane_steps(self.checkout, SHA_D, 99, self.state_dir)
+        self.assertIn("every", got)
+
+    def test_no_record_is_needed(self):
+        for path, _ in trace.load_records(self.state_dir):
+            os.unlink(path)
+        head = self.pull_request({"README": "changed"})
+        self.write_state({"waiting": {head: waits(7, 5)}})
+        pc.estimate(self.state_dir, self.checkout)
+        self.assertEqual(self.state()["waiting"][head]["lane_steps"],
+                         ["code", "docs"])
+
+    def test_a_scoped_step_out_of_scope_is_left_out(self):
+        head = self.pull_request({"README": "changed"})
+        self.write_state({"waiting": {head: waits(7, 5)}})
+        with mock.patch.object(pc, "SCOPED", {"code": (["src/*"], None)}):
+            pc.estimate(self.state_dir, self.checkout)
+        entry = self.state()["waiting"][head]
+        self.assertEqual(entry["lane_steps"], ["docs"])
+        self.assertEqual(entry["lane_scoped"], [])
+        self.assertEqual(pc.lane_cost(entry, {"docs": 5}), 5)
+
+    def test_a_scoped_step_in_scope_keeps_the_head_out_of_the_lane(self):
+        head = self.pull_request({"src/a": "b"})
+        self.write_state({"waiting": {head: waits(7, 5)}})
+        with mock.patch.object(pc, "SCOPED", {"code": (["src/*"], None)}):
+            pc.estimate(self.state_dir, self.checkout)
+        entry = self.state()["waiting"][head]
+        self.assertEqual(entry["lane_scoped"], ["code"])
+        # Never cheap, however cheap its steps have been.
+        self.assertIsNone(pc.lane_cost(entry, {"docs": 1, "code": 1}))
+
+    def test_an_unscoped_expensive_step_keeps_every_head_out(self):
+        head = self.pull_request({"README": "changed"})
+        self.write_state({"waiting": {head: waits(7, 5)}})
+        pc.estimate(self.state_dir, self.checkout)
+        entry = self.state()["waiting"][head]
+        self.assertIsNone(pc.lane_cost(entry, {"docs": 5}))
+        self.assertEqual(pc.lane_cost(entry, {"docs": 5, "code": 300}), 305)
+
+
+class TickWithoutDepends(Tick):
+    """The lane is a slot without checks.depends too (agent-forge #261)."""
+
+    def setUp(self):
+        super().setUp()
+        patch = mock.patch.object(pc, "DEPENDS", False)
+        patch.start()
+        self.addCleanup(patch.stop)
 
 
 class Worker(StateCase):

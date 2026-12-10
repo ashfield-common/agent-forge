@@ -1,6 +1,10 @@
 """Tests for bin/forge-worktree-identity. Real git throughout where git's
 scoping is the point; GitHub is faked."""
+import contextlib
+import io
 import os
+import shutil
+import tempfile
 import unittest
 
 from agent_forge import config, github
@@ -134,6 +138,52 @@ class PushApp(Worktrees):
         self.assertEqual(self.read(self.wt, "remote", "get-url",
                                    "origin").strip(), SSH)
 
+    def test_a_clone_of_another_repository_is_refused(self):
+        self.r.git(self.wt, "remote", "set-url", "origin",
+                   "git@github.com:example/other.git")
+        self.assertEqual(self.main("--push", "app", "LeadDev"), 2)
+        self.assertIn("origin is example/other, not the project's "
+                      "repository example/widget", self.err[-1])
+        self.assertIn("--repo example/other", self.err[-1])
+        self.assertEqual(self.read(self.wt, "config", "--worktree", "--get",
+                                   "remote.origin.pushurl"), "")
+
+    def test_repo_names_the_clone_s_own_repository(self):
+        self.r.git(self.wt, "remote", "set-url", "origin",
+                   "https://github.com/Example/Other.git")
+        self.assertEqual(self.main("--push", "app", "--repo", "example/other",
+                                   "LeadDev"), 0)
+        self.assertEqual(self.read(self.wt, "remote", "get-url", "--push",
+                                   "origin").strip(),
+                         "https://github.com/example/other.git")
+        self.assertEqual(self.main("--check", "--push", "app", "--repo",
+                                   "example/other", "LeadDev"), 0)
+
+    def test_repo_must_be_the_origin(self):
+        self.assertEqual(self.main("--push", "app", "--repo", "example/other",
+                                   "LeadDev"), 2)
+        self.assertIn("--repo example/other is not this clone's origin, "
+                      "example/widget", self.err[-1])
+
+    def test_check_fails_a_push_url_left_from_the_home_repository(self):
+        self.main("--push", "app", "LeadDev")
+        self.r.git(self.wt, "remote", "set-url", "origin",
+                   "git@github.com:example/other.git")
+        self.assertEqual(self.main("--check", "--push", "app", "LeadDev"), 2)
+        self.assertEqual(self.main("--check", "--push", "app", "--repo",
+                                   "example/other", "LeadDev"), 1)
+
+    def test_an_origin_off_github_is_refused(self):
+        self.r.git(self.wt, "remote", "set-url", "origin",
+                   "https://example.org/widget.git")
+        self.assertEqual(self.main("--push", "app", "LeadDev"), 2)
+        self.assertIn("names no GitHub repository", self.err[-1])
+
+    def test_repo_needs_push(self):
+        with contextlib.redirect_stderr(io.StringIO()), \
+                self.assertRaises(SystemExit):
+            tool.main(["--repo", "example/other", "LeadDev"])
+
     def test_only_this_worktree_changes(self):
         self.main("--push", "app", "LeadDev")
         self.assertEqual(self.read(self.main_wt, "remote", "get-url",
@@ -189,10 +239,77 @@ class PushApp(Worktrees):
         self.assertEqual(self.main("--check", "--push", "app", "LeadDev"), 1)
         self.assertEqual(self.main("--push", "app", "LeadDev"), 0)
 
+    def test_helper_names_the_helper_stored(self):
+        stable = "!" + self.script("stable", "x-access-token", "ghs_ours")
+        self.assertEqual(self.main("--push", "app", "--helper", stable,
+                                   "LeadDev"), 0)
+        self.assertEqual(self.read(self.wt, "config", "--worktree",
+                                   "--get-all", tool.HELPER_KEY),
+                         "\n" + stable + "\n")
+        self.assertEqual(self.main("--check", "--push", "app", "--helper",
+                                   stable, "LeadDev"), 0)
+        # The default helper is not the one stored, so --check fails.
+        self.assertEqual(self.main("--check", "--push", "app", "LeadDev"), 1)
+        self.assertIn("ghs_ours", self.fill(self.wt).stdout)
+
+    def test_helper_without_push_is_a_usage_error(self):
+        for argv in (["--helper", "!x", "LeadDev"],
+                     ["--push", "app", "--helper", "", "LeadDev"]):
+            with self.subTest(argv=argv), \
+                    self.assertRaises(SystemExit) as raised, \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.main(*argv)
+            self.assertEqual(raised.exception.code, 2)
+
     def test_the_default_helper_is_the_one_beside_this_tool(self):
         self.assertEqual(tool.HELPER, "!" + os.path.join(
-            os.path.dirname(os.path.realpath(tool.__file__)),
-            "forge-git-credential"))
+            tool.stable_bin(os.path.dirname(os.path.realpath(
+                tool.__file__))), "forge-git-credential"))
+
+
+class StableBin(unittest.TestCase):
+    """agent-forge #648: a release's helper path outlives the release."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = os.path.realpath(self.tmp.name)
+
+    def release(self, name="agent-forge"):
+        """An installation in forge-install --versions' layout:
+        `<install>` a link to `<install>.d/<sha>`."""
+        install = os.path.join(self.root, name)
+        release = os.path.join(install + ".d", "a" * 40)
+        os.makedirs(os.path.join(release, "bin"))
+        os.symlink(release, install)
+        return install, os.path.join(release, "bin")
+
+    def test_a_release_stores_the_installation_link(self):
+        install, here = self.release()
+        self.assertEqual(tool.stable_bin(here), os.path.join(install, "bin"))
+
+    def test_it_survives_the_next_pin(self):
+        # The link moves to a new release and the old one is deleted: the
+        # path stored before still names a helper.
+        install, here = self.release()
+        stored = os.path.join(tool.stable_bin(here), "forge-git-credential")
+        new = os.path.join(install + ".d", "b" * 40, "bin")
+        os.makedirs(new)
+        open(os.path.join(new, "forge-git-credential"), "w").close()
+        os.remove(install)
+        os.symlink(os.path.dirname(new), install)
+        shutil.rmtree(os.path.dirname(here))
+        self.assertTrue(os.path.exists(stored))
+
+    def test_a_plain_checkout_stores_its_own_path(self):
+        here = os.path.join(self.root, "agent-forge", "bin")
+        os.makedirs(here)
+        self.assertEqual(tool.stable_bin(here), here)
+
+    def test_a_dot_d_without_its_link_stores_its_own_path(self):
+        here = os.path.join(self.root, "agent-forge.d", "a" * 40, "bin")
+        os.makedirs(here)
+        self.assertEqual(tool.stable_bin(here), here)
 
 
 if __name__ == "__main__":

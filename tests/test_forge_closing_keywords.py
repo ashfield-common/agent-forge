@@ -77,14 +77,17 @@ class World:
     --not BASE` print (default: the pull request's shas; FAIL: an
     error); `base` the pull request's base (None: unreadable); `facts`
     the GraphQL answer's fields (None: unreadable); `kinds` {number:
-    "issue" or "pr"} (None: every number is an issue; a number missing
+    "issue", "closed" (an issue already closed) or "pr"} (None: every
+    number is an open issue; a number missing
     from it can't be looked up); `branch` the checked-out branch (None:
     unreadable); `open_pr` that branch's open pull request (None: the
-    lookup fails)."""
+    lookup fails); `below` {number: (merged, [full sha, ...])} for the
+    pull requests `--below` names."""
 
     def __init__(self, log=None, pr_log=SAME, range_out=None, fresh=None,
                  base="main", facts=SAME, kinds=None, branch="mine",
-                 open_pr=None):
+                 open_pr=None, below=None):
+        self.below = below or {}
         self.log = log
         self.pr_log = log if pr_log is SAME else pr_log
         self.range_out = range_out
@@ -125,6 +128,13 @@ class World:
         if not path.startswith(prefix):
             return 404, {}
         rest = path[len(prefix):]
+        for number, (merged, shas) in self.below.items():
+            if rest == "pulls/%d" % number:
+                return 200, {"merged_at": "2026-10-25T21:06:31Z"
+                             if merged else None}
+            if rest.startswith("pulls/%d/commits?" % number):
+                return 200, [{"sha": sha, "commit": {"message": "m"}}
+                             for sha in shas]
         if rest.startswith("pulls?state=open"):
             if self.open_pr is None:
                 return 502, {}
@@ -148,6 +158,7 @@ class World:
             issue = {"number": number}
             if kind == "pr":
                 issue["pull_request"] = {}
+            issue["state"] = "closed" if kind == "closed" else "open"
             return 200, issue
         return 404, {}
 
@@ -305,7 +316,7 @@ class ADelimiterBesideTheReference(unittest.TestCase):
         for line in ("is a transcript, and #1857's fix (#1863, open) "
                      "makes the default name",
                      "ordering fixes (#1652, #1653) between them.",
-                     "internal/pipeline, internal/remediate: two "
+                     "widget/render, widget/layout: two "
                      "doc-comment-contradicts-code fixes (#331, #323)"):
             with self.subTest(line=line):
                 self.assertEqual(tool.closers("s\n\n" + line + "\n"), set())
@@ -400,7 +411,7 @@ REAL_1253 = ("**This does not close #1159.** That closes once the apply has "
 class AFieldThatLagsTheBody(unittest.TestCase):
 
     LOG = "subject with no keyword\n\nbut fixes #1816 down here\x00"
-    SUBJECT = "httpserve: bound the constants (Fixes #1816)\n\nno keyword\x00"
+    SUBJECT = "widgetd: bound the constants (Fixes #1816)\n\nno keyword\x00"
 
     def run_main(self, body, declared=(), title="t", log=None,
                  argv=("a..b", "--pr", "1819"), the_project=None):
@@ -411,7 +422,7 @@ class AFieldThatLagsTheBody(unittest.TestCase):
 
     def test_a_declared_body_with_an_empty_field_says_wait(self):
         code, _, err = self.run_main("Fixes #1816\n")
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 3)
         self.assertIn("#1816 is declared by a closing keyword in pull "
                       "request 1819's body", err)
         self.assertIn("run the check again", err)
@@ -433,7 +444,7 @@ class AFieldThatLagsTheBody(unittest.TestCase):
         code, _, err = self.run_main(
             "Fixes #1816\n", log=self.SUBJECT,
             argv=("a..b", "--pr", "1819", "--include-subject"))
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 3)
         self.assertIn("run the check again", err)
         self.assertNotIn("new branch", err)
 
@@ -441,9 +452,19 @@ class AFieldThatLagsTheBody(unittest.TestCase):
         code, _, err = self.run_main("Fixes #1816\n",
                                      title="t (Fixes #1816)",
                                      log="no keyword\n\nnone\x00")
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 3)
         self.assertIn("run the check again", err)
         self.assertNotIn("retitle", err)
+
+    def test_a_lag_beside_a_real_finding_is_a_plain_refusal(self):
+        # 3 says only "ask again later": with anything else to fix, the
+        # author has work to do, so it is 1.
+        code, _, err = self.run_main(
+            "Fixes #1816\n",
+            log="one\n\nfixes #1816\x00two\n\nfixes #1817\x00")
+        self.assertEqual(code, 1)
+        self.assertIn("#1817 will close on merge and the pull request does "
+                      "not say so", err)
 
     def test_once_the_field_settles_it_passes(self):
         code, _, err = self.run_main("Fixes #1816\n", declared=[1816])
@@ -453,7 +474,7 @@ class AFieldThatLagsTheBody(unittest.TestCase):
         rerun = "re-run the failed job (`gh run rerun --failed <run>`)"
         code, _, err = self.run_main("Fixes #1816\n",
                                      the_project=project(rerun=rerun))
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 3)
         self.assertIn("gh run rerun --failed", err)
         self.assertNotIn("Merger", err)
 
@@ -515,6 +536,28 @@ class NegatedClosers(unittest.TestCase):
                 '#1271, which\nstays open.')
         self.assertEqual(tool.negated_closers(body, {1271}),
                          [(1271, "Neither fixes #1271, which stays open.")])
+
+    # A real body (2026-11-29), cut to its two sentences about the issue.
+    DENIED_ELSEWHERE = ("Then I'll run `the check` and close #8423.\n\n"
+                 "This closes nothing; #8423 closes once the roll is out.\n")
+
+    def test_a_denial_in_another_sentence_names_the_close(self):
+        self.assertEqual(
+            tool.negated_closers(self.DENIED_ELSEWHERE, {8423}),
+            [(8423, "This closes nothing; #8423 closes once the roll is "
+                    "out.")])
+
+    def test_a_denial_of_another_issue_leaves_the_close_alone(self):
+        self.assertEqual(tool.negated_closers(
+            "Fixes #20. It does not touch #21.", {20}), [])
+
+    def test_a_quoted_mention_in_a_denial_is_not_read(self):
+        self.assertEqual(tool.negated_closers(
+            "Fixes #20. It does not change `#20`'s text.", {20}), [])
+
+    def test_an_entity_is_not_a_mention(self):
+        self.assertEqual(tool.negated_closers(
+            "Fixes #20. No &#20; here.", {20}), [])
 
     def test_nothing_is_a_denial(self):
         self.assertEqual(
@@ -584,11 +627,22 @@ class MainThroughThePullRequest(unittest.TestCase):
         self.assertIn("#1159", err)
         self.assertIn("will close on merge:         #1159", out)
 
+    def test_a_stacked_layer_s_denial_is_one_though_nothing_is_declared(self):
+        # GitHub declares no closes for a pull request into another
+        # branch; the Merger retargets it to the default branch just
+        # before merging, and the denied keyword then closes the issue.
+        body = ("Part of #14033, stacked on #14046. **It does not fix "
+                "#14033.**\n\nMore prose.\n")
+        code, _, err = self.run_main(body, [])
+        self.assertEqual(code, 1)
+        self.assertIn("#14033 will close on merge from a sentence in the "
+                      "body that denies it", err)
+
     def test_the_denial_s_remedy_says_how_to_run_it_again(self):
         _, _, err = self.run_main(REAL_1253, [1159])
         self.assertIn("Reword so no closing keyword sits in front of the "
                       "number, then run the check again (the Merger does, "
-                      "on its next tick).", err)
+                      "within a few minutes).", err)
 
     def test_a_meant_close_prints_the_set_and_is_zero(self):
         code, out, _ = self.run_main("Fixes #1251.", [1251])
@@ -611,9 +665,20 @@ class MainThroughThePullRequest(unittest.TestCase):
         self.assertIn("#1879", err)
 
 
+    def test_a_commit_closing_an_issue_already_closed_passes(self):
+        world = the_branch("subject\n\nfixes #1072\x00",
+                           facts={"declared": [], "body": "plain"},
+                           kinds={1072: "closed"})
+        code, out, err = world.main(["a..b", "--pr", "1253"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("will close on merge:         (nothing)", out)
+        world.kinds = {1072: "issue"}
+        self.assertEqual(world.main(["a..b", "--pr", "1253"])[0], 1)
+
+
 class ASubjectOnlyCloser(unittest.TestCase):
 
-    SUBJECT_ONLY = ("httpserve: bound the constants (Fixes #1816)\n\n"
+    SUBJECT_ONLY = ("widgetd: bound the constants (Fixes #1816)\n\n"
                     "no keyword here\x00")
 
     def run_main(self, declared, argv=("a..b", "--pr", "1819"), log=None):
@@ -789,6 +854,16 @@ class IsIssue(unittest.TestCase):
         self.assertIs(tool.is_issue(1004, answering(
             200, {"number": 1004, "pull_request": {}})), False)
 
+    def test_a_closed_issue_is_false(self):
+        # Seen on 2026-10-26: a commit brought in from another pull
+        # request's branch, which had merged by squash, kept its "fixes"
+        # in this branch's history. The issue was closed already, and
+        # the author got past the refusal by declaring it.
+        self.assertIs(tool.is_issue(1072, answering(
+            200, {"number": 1072, "state": "closed"})), False)
+        self.assertIs(tool.is_issue(1072, answering(
+            200, {"number": 1072, "state": "open"})), True)
+
     def test_a_failed_lookup_is_none_not_true(self):
         self.assertIsNone(tool.is_issue(1, answering(404, {})))
 
@@ -821,6 +896,13 @@ class SurveyFiltersPullRequests(unittest.TestCase):
             "subject\n\ncloses #1004 and fixes #1072\x00",
             {1004: "pr", 1072: "issue"})
         self.assertEqual(from_commits, {1072})
+
+    def test_a_closed_issue_closer_is_dropped(self):
+        undeclared, from_commits, _ = self.survey(
+            "subject\n\nfixes #1072, merged with its own pull request\x00",
+            {1072: "closed"})
+        self.assertEqual(from_commits, set())
+        self.assertEqual(undeclared, set())
 
     def test_an_unresolvable_number_refuses_rather_than_guessing(self):
         undeclared, unknown, known = self.survey(
@@ -1006,6 +1088,12 @@ class CheckBody(TextFile, unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn(":2:3:", out)
         self.assertIn("#7", out)
+
+    def test_a_denial_in_another_sentence_exits_one(self):
+        rc, out = self.run_on(NegatedClosers.DENIED_ELSEWHERE, "body",
+                              declares=[8423])
+        self.assertEqual(rc, 1)
+        self.assertIn("#8423", out)
 
     def test_an_unreadable_file_exits_two_rather_than_zero(self):
         err = io.StringIO()
@@ -1370,16 +1458,86 @@ class TheCommitsComeFromThePullRequest(unittest.TestCase):
         self.assertIn("1 commit(s) examined, from pull request 1972's "
                       "commits", out)
 
-    def test_commits_it_could_not_fetch_are_two(self):
+    def test_commits_github_did_not_answer_for_are_three(self):
+        # A 5xx (World's 502) is GitHub failing for now: asked again later,
+        # not refused. As a merge gate, 2 handed a pull request back to
+        # an author with nothing to fix (2026-11-11).
         world = World(log=None, pr_log=None, facts=None)
-        code, _, _ = world.main(["--pr", "1972"])
-        self.assertEqual(code, 2)
+        code, _, err = world.main(["--pr", "1972"])
+        self.assertEqual(code, 3)
+        self.assertIn("did not answer for now", err)
+
+    def test_a_rate_limit_is_three_and_a_plain_refusal_two(self):
+        for status, body, want in (
+                (403, {"message": "API rate limit exceeded for x"}, 3),
+                (429, {}, 3), (0, {"message": "timed out"}, 3),
+                (404, {"message": "Not Found"}, 2),
+                (403, {"message": "Resource not accessible"}, 2)):
+            world = World(log=None, pr_log=None, facts=None)
+            plain = world.call
+
+            def call(url, token, scheme="Bearer", method="GET", body_=None,
+                     **kw):
+                if "/commits?" in url:
+                    return status, body
+                return plain(url, token, scheme, method, kw.get("body"))
+            world.call = call
+            code, _, _ = world.main(["--pr", "1972"])
+            self.assertEqual(code, want, (status, body))
 
     def test_an_empty_commit_list_is_two_and_not_a_clean_run(self):
         world = World(log=None, pr_log="", facts=None)
         code, _, err = world.main(["--pr", "1972"])
         self.assertEqual(code, 2)
         self.assertIn("could not read pull request 1972's commits", err)
+
+
+class ALowerLayersCommits(unittest.TestCase):
+    """A restacked layer carries the merged layer below's commits, whose
+    keywords that layer's merge already closed (agent-forge #92)."""
+
+    LOG = ("lower: the bars (Closes #4466)\n\nbody\x00"
+           "upper: the panels\n\nnothing\x00")
+
+    def world(self, merged=True, shas=None):
+        return World(log=self.LOG, facts={"declared": ()}, below={
+            4474: (merged, full_shas(self.LOG)[:1] if shas is None
+                   else shas)})
+
+    def test_without_below_the_lower_keyword_is_a_finding(self):
+        code, _out, err = self.world().main(["--pr", "4479",
+                                             "--include-subject"])
+        self.assertEqual(code, 1)
+        self.assertIn("#4466", err)
+
+    def test_below_leaves_the_lower_layers_commits_out(self):
+        code, out, _err = self.world().main(
+            ["--pr", "4479", "--include-subject", "--below", "4474"])
+        self.assertEqual(code, 0)
+        self.assertIn("1 commit(s) examined, from pull request 4479's "
+                      "commits, less 1 of merged #4474's", out)
+
+    def test_an_empty_below_is_no_below(self):
+        code, _out, _err = self.world().main(
+            ["--pr", "4479", "--include-subject", "--below"])
+        self.assertEqual(code, 1)
+
+    def test_a_layer_that_has_not_merged_is_two(self):
+        code, _out, err = self.world(merged=False).main(
+            ["--pr", "4479", "--below", "4474"])
+        self.assertEqual(code, 2)
+        self.assertIn("pull request 4474 has not merged", err)
+
+    def test_commits_it_could_not_read_are_two(self):
+        code, _out, err = self.world(shas=[]).main(
+            ["--pr", "4479", "--below", "4474"])
+        self.assertEqual(code, 2)
+        self.assertIn("could not read pull request 4474's commits", err)
+
+    def test_below_needs_a_pull_request(self):
+        with self.assertRaises(SystemExit), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.world().main(["a..b", "--below", "4474"])
 
 
 class NotReachableFrom(unittest.TestCase):
@@ -1659,7 +1817,7 @@ class TheMergeGate(unittest.TestCase):
     from a checkout of the default branch, nothing the gate needs may be
     local: every git read fails here, and the verdict still comes."""
 
-    SUBJECT_ONLY = "httpserve: bound the timeouts (Fixes #1816)\n\nno keyword\x00"
+    SUBJECT_ONLY = "widgetd: bound the timeouts (Fixes #1816)\n\nno keyword\x00"
 
     def gate(self):
         found = [argv for argv in example()["merge"]["gate"]

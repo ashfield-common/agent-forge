@@ -1,0 +1,880 @@
+#!/usr/bin/env python3
+"""Watch how fast work lands, and file an issue when a figure is out of line.
+
+    forge-stats-watch [--dry-run]
+
+Run every hour from cron, through forge-cron-run, on the host that runs
+the build check (designs/0024). It takes `forge-stats`' figures over
+the last `window_hours` (default 6) and over the `baseline_days`
+(default 7) before that window, and judges each figure named in the
+configuration's `stats_watch.figures`:
+
+    check_run      the build check's run time, median, in minutes:
+                   over `limit`, or over `ratio` x the baseline's
+    check_wait     the wait for a slot, p90, in minutes: the same
+    pr_turnaround  a pull-request head's wait and run, median: the same
+    merge_time     joined the queue to merged, median: the same
+    merge_rate     merges an hour while the queue held an approved
+                   pull request: under `limit`, or under the
+                   baseline's over `ratio`, judged only when the queue
+                   held one for an hour or more
+    slots_busy     the slots busy, in percent: over `limit`
+    main_red       red build checks of the default branch: any
+    nightly_red_hours  the hours since the last green nightly ended
+                   (forge-nightly, designs/0028), 0 while the newest
+                   is green: over `limit`, else any above 0
+    main_cpu       a default-branch run's CPU seconds, median, over all
+                   its steps or, with `step`, that step's: over `limit`
+                   (CPU seconds), or over `ratio` x the baseline's. The
+                   cost every check pays grows unseen as tests are added
+                   (designs/0024, third amendment); CPU time, unlike run
+                   time, is little moved by how busy the host is
+    check_cpu_per_merge  the CPU seconds of every build-check run that
+                   finished in the window, of every kind, over the pull
+                   requests merged in it: over `limit` (CPU seconds),
+                   or over `ratio` x the baseline's; its samples are the
+                   merges. The cost of the gate per change landed; it
+                   climbs before the slots fill (agent-forge #394)
+    cache_over_limit  the build check's slots that ended a prune still
+                   over `checks.cache_limit` (forge-pr-check's
+                   CACHE-OVER-LIMIT lines in its verdicts.log): any.
+                   Past the limit the prune removes every incremental
+                   session, so each run then builds from nothing
+                   (designs/0024, fifth amendment); the value shown is
+                   the worst slot's excess
+    quick_run      the quick check's run time on heads, median, in
+                   minutes (checks.quick, designs/0055): over `limit`,
+                   or over `ratio` x the baseline's. The quick check is
+                   meant to stay short; when it creeps up, move tests to
+                   the train
+    quick_run_cpu  a quick run's CPU time over its steps, median, in CPU
+                   seconds: over `limit`, or over `ratio` x the
+                   baseline's. Little moved by how busy the host is.
+                   With `step`, that step's alone, as for main_cpu
+                   (quick_run takes `step` too, for its wall time)
+    quick_tier_run  the whole quick tier's run time on heads, median, in
+                   minutes: quick_run without a `step`, kept beside a
+                   quick_run that counts one step, so the tier's cost
+                   is still watched when a step has its own budget
+    quick_tier_cpu  the whole quick tier's CPU time, median, in CPU
+                   seconds: quick_run_cpu without a `step`, likewise
+    red_train_tops_per_merge  the Merger's predictions (a train's or
+                   batch's top) whose run went red, over the merges:
+                   over `limit`, or over `ratio` x the baseline's; its
+                   samples are the merges. With checks.quick
+                   (designs/0055) each is a red the quick check on
+                   the heads let through: when it climbs, move a step
+                   from the "train" tier to "both"
+
+From `forge-flow`'s figures (designs/0045), read in this process from
+the same state directory:
+
+    hand_backs_per_merge  hand-backs told to every pull request,
+                   divided by the merges: over `limit`, or over
+                   `ratio` x the baseline's; its samples are the
+                   merges
+    runs_per_merge  build-check runs started in the window (of every
+                   kind, stopped ones too) over the merges: over
+                   `limit`, or over `ratio` x the baseline's; its
+                   samples are the merges
+    prs_per_slot   pull requests merged per green run they rested on:
+                   under `limit`, or under the baseline's over `ratio`;
+                   its samples are those runs
+    reviewer_busy  the busiest reviewer's share of the window spent
+                   busy, in percent: over `limit`. Only reviewers the
+                   router listed for nearly the whole window count, and
+                   `min_samples` doesn't apply
+
+A figure from fewer than `min_samples` (default 5) samples is not
+judged, nor a `ratio` against a baseline that thin. merge_rate's
+samples are the approved pull requests that waited in the queue during
+the window, and its hours are only those in which the queue held at
+least one, so a quiet spell, with little or nothing to merge, is never
+a fault (designs/0024, second amendment).
+main_red and cache_over_limit are counts, not statistics, so one is
+enough, and
+nightly_red_hours is a reading of forge-nightly's state at the end of
+the window, so `min_samples` doesn't apply to it either.
+
+**One open issue per figure.** A figure out of line opens an issue
+labelled `label` (default `stats-watch`) and `<labels.owner_prefix><owner>`
+(whose it is: the figure's own `owner`, else the watch's), with the window's and the baseline's figures, the rule
+that tripped and the `forge-stats` command to see more. The issue is
+found again by that label and its `Figure: <name>` line, so an issue an
+earlier run filed is found even without this tool's state. While the
+figure stays out, the issue gets one comment every `remind_hours`
+(default 6) with the new figures. Once it has been judged in line at
+every run for a whole window, the issue is closed with a comment
+saying so. Everything is written as the App named by `as` (default
+the Merger, `merge.merger`), with a token minted as forge-app-token
+does.
+
+**A shorter window as well** (designs/0024, fourth amendment). A
+figure with `short_hours` (from 1 to under `window_hours`) is also
+judged over its last `short_hours`, against the same baseline, and is
+out of line when either window is: a dip of a few hours shows before
+it moves the long window. merge_rate's hours are still only those the
+queue held work, so a quiet night is not a dip. An issue still closes
+only after a whole `window_hours` in line.
+
+**Who else is told.** `notify` lists agents (sent to their sessions,
+or a stand-in's) and XMPP addresses, and `notify_rooms` rooms' JIDs;
+each is sent one line through the router's relay (the `relay`
+section) when an issue is opened. One the relay doesn't take is tried
+again at the next run while the issue stays open.
+
+**Context for slow checks.** When check_run, check_wait,
+pr_turnaround or main_cpu is out of line, the issue and its reminders
+also give the slots busy over the window and the host's load average:
+the 15-minute load this watch samples at each run, over the window,
+beside the host's CPUs. A check that is slow because the host is busy
+then reads as contention, not as heavier tests.
+
+The watch only reports: it changes no slot, setting or queue.
+
+State (each figure's issue, when it was last commented on, since
+when it has been in line and who is still to be told; the load
+samples) is kept in
+~/.local/state/agent-forge/<project>/stats-watch/state.json. A failure
+to reach GitHub skips the hour and says so on stderr; nothing is
+saved, so the next hour tries again. `--dry-run` prints what it would
+do and changes nothing, on GitHub or in the state. Without a
+`stats_watch` section it does nothing.
+
+From the build-check host's crontab, a few minutes past each hour:
+
+    7 * * * * FORGE_CRON_CHECKOUT=$HOME/widget-cron \
+        $HOME/.local/bin/forge-cron-run forge-stats-watch
+
+It mints its own token, so the job needs no `$FORGE_CRON_APP`.
+
+Exit status: 0 done, including when figures are out of line (the
+issues say so); 2 no configuration, or GitHub could not be read or
+refused a write.
+"""
+
+import argparse
+import datetime
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import sys
+import urllib.parse
+
+BIN = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.dirname(BIN))
+from agent_forge import config, github, locks, state  # noqa: E402
+
+PROG = "forge-stats-watch"
+DEFAULTS = {"window_hours": 6, "baseline_days": 7, "label": "stats-watch",
+            "remind_hours": 6, "min_samples": 5}
+# What each figure is, for titles and bodies, and its unit.
+WHAT = {
+    "check_run": ("the build check's run time, median", "min"),
+    "check_wait": ("the wait for a build-check slot, p90", "min"),
+    "pr_turnaround": ("a pull-request head's wait and run, median", "min"),
+    "merge_time": ("joined the queue to merged, median", "min"),
+    "merge_rate": ("merges an hour", "an hour"),
+    "slots_busy": ("the build check's slots busy", "%"),
+    "main_red": ("red build checks of the default branch", "red"),
+    "nightly_red_hours": ("the hours since the last green nightly", "h"),
+    "main_cpu": ("a default-branch run's CPU time, median", "CPU-s"),
+    "check_cpu_per_merge": ("the build check's CPU time ÷ merges",
+                            "CPU-s a merge"),
+    "cache_over_limit": ("build-check slots over their cache limit",
+                         "over"),
+    "red_train_tops_per_merge": ("red train tops ÷ merges", "per merge"),
+    "quick_run": ("the quick check's run time on heads, median", "min"),
+    "quick_run_cpu": ("a quick run's CPU time, median", "CPU-s"),
+    "quick_tier_run": ("the whole quick tier's run time on heads, median",
+                       "min"),
+    "quick_tier_cpu": ("the whole quick tier's CPU time, median", "CPU-s"),
+    "hand_backs_per_merge": ("hand-backs told (all pull requests) ÷ merges",
+                             "per merge"),
+    "prs_per_slot": ("pull requests merged per green run", "per run"),
+    "runs_per_merge": ("build-check runs ÷ merges", "per merge"),
+    "reviewer_busy": ("the busiest reviewer's time busy", "%"),
+}
+# The figures forge-flow computes (designs/0045), and those judged as
+# floors: out of line when too low.
+FLOW = ("hand_backs_per_merge", "prs_per_slot", "reviewer_busy",
+        "runs_per_merge")
+FLOORS = ("merge_rate", "prs_per_slot")
+# The figures a busy host slows down: their issues say how busy it was.
+CONTENDED = ("check_run", "check_wait", "pr_turnaround", "main_cpu",
+             "quick_run", "quick_tier_run")
+# forge-pr-check's line for a slot left over checks.cache_limit after a
+# prune; an instance's name may follow the word.
+OVER_RE = re.compile(r"^(\S+) CACHE-OVER-LIMIT (?:\S+ )?(slot \d+): (\d+) "
+                     r"bytes over the limit of (\d+)")
+FIGURE_RE = re.compile(r"^Figure: ([a-z_]+)\s*$", re.MULTILINE)
+OUT, IN, UNJUDGED = "out", "in", "unjudged"
+
+
+def iso(when):
+    return when.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def stamp(when):
+    return when.strftime("%Y-%m-%dT%H:%MZ")
+
+
+def parse_time(text):
+    return datetime.datetime.fromisoformat(
+        text.replace("Z", "+00:00")).astimezone(datetime.timezone.utc)
+
+
+def _load_tool(name):
+    loader = importlib.machinery.SourceFileLoader(
+        name.replace("-", "_"), os.path.join(BIN, name))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def forge_stats(environ):
+    """A function (since, until) -> forge-stats' JSON for that window, or
+    None when there are no records. forge-stats runs in this process,
+    with `--no-github`: no watched figure comes from GitHub."""
+    tool = _load_tool("forge-stats")
+
+    def stats(since, until):
+        lines = []
+        rc = tool.main(["--json", "--no-github", "--since", iso(since),
+                        "--until", iso(until)], lines.append, environ)
+        if rc == 2 and lines and lines[0].startswith("NO-RECORDS"):
+            return None
+        if rc != 0:
+            raise RuntimeError("forge-stats: %s" % " ".join(lines))
+        return json.loads(lines[0])
+    return stats
+
+
+def cache_over(path):
+    """A function (since, until) -> {"cache_over_limit": (worst, slots)}
+    from forge-pr-check's verdicts.log at `path`: the most any slot was
+    left over checks.cache_limit after a prune in [since, until), in G,
+    and how many slots were. A log that isn't there reads as none."""
+    over = []
+    try:
+        with open(path, errors="replace") as handle:
+            for line in handle:
+                if "CACHE-OVER-LIMIT" not in line:
+                    continue
+                match = OVER_RE.match(line)
+                if match:
+                    try:
+                        when = parse_time(match.group(1))
+                    except ValueError:
+                        continue
+                    over.append((when, match.group(2),
+                                 int(match.group(3)) / (1 << 30)))
+    except OSError:
+        pass
+
+    def figure(since, until):
+        seen = {}
+        for when, slot, size in over:
+            if since <= when < until:
+                seen[slot] = max(seen.get(slot, 0), size)
+        return {"cache_over_limit": (max(seen.values(), default=0),
+                                     len(seen))}
+    return figure
+
+
+def pr_check_log(environ):
+    """forge-pr-check's verdicts.log for the project."""
+    checkout = environ.get("FORGE_CRON_CHECKOUT")
+    project = config.load(None, environ, cwd=os.path.expanduser(
+        checkout) if checkout else None)
+    return os.path.join(locks.state_dir(project.name, "pr-check", environ,
+                                        create=False), "verdicts.log")
+
+
+def forge_flow(environ):
+    """A function (since, until) -> {figure: (value, samples)} for the
+    FLOW figures, from forge-flow run in this process over the
+    project's state directory."""
+    tool = _load_tool("forge-flow")
+    checkout = environ.get("FORGE_CRON_CHECKOUT")
+    project = config.load(None, environ, cwd=os.path.expanduser(
+        checkout) if checkout else None)
+    state_dir = os.path.dirname(locks.state_dir(project.name, "merger",
+                                                environ, create=False))
+    agents = set(project.reviewers())
+    reviewers = agents | {s for s, a in project.by_session().items()
+                          if a in agents}
+    cache = {}
+
+    def flow(since, until):
+        if until not in cache:
+            cache[until] = tool.Flow(state_dir, until, project.section(
+                "checks").get("slots"), reviewers)
+        return cache[until].watch_figures(since, until)
+    return flow
+
+
+MIN_HELD_HOURS = 1
+
+
+def merge_rate(queue, hours):
+    """Merges an hour over the hours the queue held an approved pull
+    request; None when it held one for less than MIN_HELD_HOURS. An
+    older forge-stats, without `held_seconds`, gives merges over the
+    whole window."""
+    held = queue.get("held_seconds")
+    if held is None:
+        return queue.get("merges", 0) / hours if hours else None
+    held /= 3600
+    return queue.get("merges", 0) / held if held >= MIN_HELD_HOURS else None
+
+
+def figures(stats, hours, watched=None):
+    """{figure: (value, samples)} from forge-stats' JSON over `hours`,
+    in the units `limit` is given in; values None where there were no
+    samples. None stats (no records) give every figure no samples.
+    `watched` is the configuration's figures, for main_cpu's `step`."""
+    if not stats:
+        return {name: (None, 0) for name in WHAT}
+    check, queue = stats.get("check") or {}, stats.get("queue") or {}
+    cpu = check.get("main_cpu") or {}
+    step = ((watched or {}).get("main_cpu") or {}).get("step")
+    cpu = ((cpu.get("steps") or {}).get(step) if step
+           else cpu.get("total")) or {}
+    # The quick run's figures can count one step alone (a budget for
+    # that step), as main_cpu can.
+    # With `part` too, one part of that step, as its log names it
+    # (agent-forge #548).
+    quick = check.get("quick_cpu") or {}
+
+    def one(figure, steps, parts):
+        rules = (watched or {}).get(figure) or {}
+        step, part = rules.get("step"), rules.get("part")
+        if part:
+            return ((quick.get(parts) or {}).get(step) or {}).get(part) \
+                or {"n": 0}
+        return ((quick.get(steps) or {}).get(step) or {"n": 0}) if step \
+            else None
+    quick_cpu = one("quick_run_cpu", "steps", "steps_parts") or quick
+    quick_wall = one("quick_run", "steps_wall", "steps_parts_wall")
+
+    tier_ran = ((check.get("tiers") or {}).get("quick") or {}).get("ran") or {}
+
+    def minutes(part, key):
+        value, n = part.get(key), part.get("n", 0)
+        return (None if value is None else value / 60), n
+    busy = check.get("busy_share")
+    ran = (check.get("ran") or {}).get("n", 0)
+    waiting = queue.get("waiting", 0)
+    red_hours = (stats.get("nightly") or {}).get("red_hours")
+    every = check.get("cpu_all") or {}
+    merges = queue.get("merges", 0)
+    return {
+        "check_run": minutes(check.get("ran") or {}, "median"),
+        "check_wait": minutes(check.get("waited") or {}, "p90"),
+        "pr_turnaround": minutes(
+            check.get("pull_request_seen_to_verdict") or {}, "median"),
+        "merge_time": minutes(queue.get("queue_to_merge") or {}, "median"),
+        "merge_rate": (merge_rate(queue, hours), waiting),
+        "slots_busy": (None if busy is None else 100 * busy, ran),
+        "main_red": ((check.get("red") or {}).get("main", 0),
+                     (check.get("runs") or {}).get("main", 0)),
+        "nightly_red_hours": (red_hours, 0 if red_hours is None else 1),
+        "main_cpu": (cpu.get("median"), cpu.get("n", 0)),
+        "check_cpu_per_merge": (
+            every["seconds"] / merges if merges and every.get("runs")
+            else None, merges),
+        "red_train_tops_per_merge": (
+            (check.get("red") or {}).get("prediction", 0) / merges
+            if merges else None, merges),
+        "quick_run": minutes(quick_wall or tier_ran, "median"),
+        "quick_run_cpu": (quick_cpu.get("median"), quick_cpu.get("n", 0)),
+        # The whole tier, whatever `step` the two above count.
+        "quick_tier_run": minutes(tier_ran, "median"),
+        "quick_tier_cpu": (quick.get("median"), quick.get("n", 0)),
+    }
+
+
+def show(figure, value):
+    if value is None:
+        return "-"
+    unit = WHAT[figure][1]
+    if figure == "main_red":
+        return "%d red" % value
+    if figure == "nightly_red_hours":
+        return "%.1f h" % value
+    if figure == "merge_rate":
+        return "%.1f an hour" % value
+    if figure in ("main_cpu", "quick_run_cpu", "quick_tier_cpu"):
+        return "%.0f CPU-s" % value
+    if figure == "check_cpu_per_merge":
+        return "%.0f CPU-s (%.1f CPU-hours) a merge" % (value, value / 3600)
+    if figure == "cache_over_limit":
+        return "%.0fG over" % value
+    if figure in ("hand_backs_per_merge", "prs_per_slot",
+                  "runs_per_merge", "red_train_tops_per_merge"):
+        return "%.2f %s" % (value, unit)
+    if unit == "%":
+        return "%.0f%%" % value
+    return "%.1f min" % value
+
+
+def judge(figure, rules, window, baseline, min_samples):
+    """(OUT, IN or UNJUDGED, why) for one figure, from its window's and
+    baseline's (value, samples)."""
+    value, n = window
+    base, base_n = baseline
+    if figure == "main_red":
+        if value:
+            return OUT, "%s in the window" % show(figure, value)
+        return IN, "no red build checks of the default branch"
+    if figure == "cache_over_limit":
+        if n:
+            return OUT, "%d slot%s ended a prune over the cache limit, the "\
+                "worst %s" % (n, "" if n == 1 else "s", show(figure, value))
+        return IN, "no slot ended a prune over the cache limit"
+    if figure == "nightly_red_hours":
+        if value is None:
+            return UNJUDGED, "no nightly judged by forge-nightly"
+        limit = rules.get("limit", 0)
+        if value > limit:
+            return OUT, "red for %s%s" % (show(figure, value), (
+                ", over the limit of %s" % show(figure, limit))
+                if limit else "")
+        return IN, ("green" if not value else
+                    "red for %s" % show(figure, value))
+    if figure == "reviewer_busy":
+        if value is None:
+            return UNJUDGED, "no reviewer listed by the router for the window"
+        limit = rules.get("limit")
+        if limit is not None and value > limit:
+            return OUT, "%s, over the limit of %s" % (
+                show(figure, value), show(figure, limit))
+        return IN, show(figure, value)
+    if figure == "merge_rate" and not n:
+        return UNJUDGED, "no approved pull request waited"
+    if figure == "merge_rate" and value is None:
+        return UNJUDGED, ("the queue held approved work for under %d h"
+                          % MIN_HELD_HOURS)
+    if value is None or n < min_samples:
+        return UNJUDGED, "%d samples, fewer than %d" % (n, min_samples)
+    ratio = rules.get("ratio")
+    have_base = (ratio is not None and base is not None
+                 and base_n >= min_samples and base > 0)
+    if figure in FLOORS:
+        floor = rules.get("limit")
+        if floor is not None and value < floor:
+            return OUT, "%s, under the limit of %s" % (
+                show(figure, value), show(figure, floor))
+        if not have_base:
+            return (IN, show(figure, value)) if floor is not None \
+                else (UNJUDGED, "no baseline to compare with")
+        if value < base / ratio:
+            return OUT, "%s, under the baseline's %s over %g" % (
+                show(figure, value), show(figure, base), ratio)
+        return IN, show(figure, value)
+    limit = rules.get("limit")
+    if limit is not None and value > limit:
+        return OUT, "%s, over the limit of %s" % (
+            show(figure, value), show(figure, limit))
+    if have_base and value > ratio * base:
+        return OUT, "%s, over %g x the baseline's %s" % (
+            show(figure, value), ratio, show(figure, base))
+    if limit is None and not have_base:
+        return UNJUDGED, "no limit, and no baseline to compare with"
+    return IN, show(figure, value)
+
+
+class Watch:
+    """One run: the settings, the windows and what to write."""
+
+    def __init__(self, project, now, dry_run, out, err):
+        self.project = project
+        self.cfg = dict(DEFAULTS, **project.section("stats_watch"))
+        self.name = self.cfg.get("as") or project.section("merge").get(
+            "merger", "Merger")
+        self.now = now
+        self.dry_run = dry_run
+        self.out, self.err = out, err
+        self.window = datetime.timedelta(hours=self.cfg["window_hours"])
+        self.baseline = datetime.timedelta(days=self.cfg["baseline_days"])
+        self.remind = datetime.timedelta(hours=self.cfg["remind_hours"])
+
+    def owner(self, figure):
+        """Whose `figure`'s issue is: its own `owner`, else the watch's."""
+        rules = (self.cfg.get("figures") or {}).get(figure) or {}
+        return rules.get("owner") or self.cfg["owner"]
+
+    def owner_label(self, figure):
+        prefix = self.project.section("labels").get("owner_prefix", "Owner:")
+        return prefix + self.owner(figure)
+
+    def signature(self):
+        return ("Written by forge-stats-watch, agent-forge's watch on how "
+                "fast work lands.\n\n— %s" % self.name)
+
+    def table(self, figure, window, baseline, short=None):
+        """The window's and the baseline's figures; with `short`
+        ((hours, (value, samples))), the short window's too."""
+        hours = self.cfg["window_hours"]
+        rows = [
+            "| | Last %d h, to %s | The %d days before |" % (
+                hours, stamp(self.now), self.cfg["baseline_days"]),
+            "| --- | --- | --- |",
+            "| `%s` | %s (%d samples) | %s (%d samples) |" % (
+                figure, show(figure, window[0]), window[1],
+                show(figure, baseline[0]), baseline[1])]
+        if short:
+            rows.append("| `%s`, last %d h | %s (%d samples) | |" % (
+                figure, short[0], show(figure, short[1][0]), short[1][1]))
+        return "\n".join(rows)
+
+    def rules_text(self, figure, rules):
+        parts = ["step `%s`" % rules["step"]] if "step" in rules else []
+        if "part" in rules:
+            parts.append("part `%s`" % rules["part"])
+        if "limit" in rules:
+            parts.append("limit %s" % show(figure, rules["limit"]))
+        if "ratio" in rules:
+            parts.append("ratio %g x the baseline" % rules["ratio"])
+        if "short_hours" in rules:
+            parts.append("judged over the last %d h as well"
+                         % rules["short_hours"])
+        return ", ".join(parts) or "any is out of line"
+
+    def command(self):
+        return "forge-stats --since %s --until %s" % (
+            stamp(self.now - self.window), stamp(self.now))
+
+    def open_body(self, figure, rules, why, window, baseline, short=None,
+                  context=None):
+        return "\n\n".join([
+            "`%s`, %s, is out of line: %s." % (figure, WHAT[figure][0], why),
+            self.table(figure, window, baseline, short)] + (
+                [context] if context else []) + [
+            "Its rules: %s (the configuration's `stats_watch`)."
+            % self.rules_text(figure, rules),
+            "To see more, on the build-check host:\n\n    %s"
+            % self.command(),
+            "forge-stats-watch comments here every %d h while it stays out "
+            "of line, and closes this once it has been back in line for a "
+            "whole window (%d h). It only reports: what the slowdown means "
+            "is %s's to decide." % (self.cfg["remind_hours"],
+                                    self.cfg["window_hours"],
+                                    self.owner(figure)),
+            "Figure: %s" % figure, self.signature()])
+
+
+def worse(verdict, short, hours):
+    """The verdict of a figure judged over its window and, with `short`
+    (that window's verdict), over its last `hours` too: out of line
+    when either window is."""
+    if short and short[0] == OUT and verdict[0] != OUT:
+        return OUT, "over the last %d h, %s" % (hours, short[1])
+    return verdict
+
+
+def contention(figure, window, loads, cpus, hours):
+    """For a figure a busy host slows down, a paragraph on how busy it
+    was over the window: slots busy, and the load samples `loads`
+    (15-minute load averages) beside `cpus`. None for other figures."""
+    if figure not in CONTENDED:
+        return None
+    busy = window.get("slots_busy", (None, 0))[0]
+    parts = ["Over the last %d h the build check's slots were %s busy"
+             % (hours, "-" if busy is None else "%.0f%%" % busy)]
+    if loads:
+        ordered = sorted(loads)
+        parts.append("the host's 15-minute load average was %.1f median "
+                     "and %.1f at most (%d samples, one a run) on %s CPUs"
+                     % (ordered[len(ordered) // 2], ordered[-1], len(loads),
+                        cpus or "?"))
+    else:
+        parts.append("no load average was sampled")
+    return "%s. A check that runs slower as the host gets busier is " \
+        "contention, not heavier work." % "; ".join(parts)
+
+
+def relay_notifier(project, environ, opener=None):
+    """A function (kind, address, text) -> None when the relay took the
+    message, else why not: the router's own poster, from the same
+    `relay` section. `kind` "room" posts to a room's JID; "agent" to an
+    XMPP address or, for one of `agents`, to each of her sessions (or
+    her stand-in's), as forge-merger does."""
+    router = _load_tool("forge-router")
+    router.configure(project, rules=False)
+    relay = environ.get("FORGE_ROUTER_RELAY", router.RELAY)
+    token = router.relay_token()
+    posters = {kind: router.make_poster(relay, token, *(
+        [opener] if opener else []), kind=kind) for kind in ("agent", "room")}
+
+    def send(kind, to, text):
+        if kind == "room" or to not in project.agents:
+            return posters[kind](to, text)
+        problems = []
+        for session in project.sessions(project.stand_in(to)):
+            why = posters["agent"](session, text)
+            if why is None:
+                return None
+            problems.append(why)
+        return "; ".join(problems) or "no session"
+    return send
+
+
+def notify(watch, send, figure, entry):
+    """Tell everyone still in `entry`'s `notify` of its issue; keep
+    those the relay didn't take, for the next run."""
+    pending = entry.get("notify") or []
+    if not pending:
+        return
+    number = entry.get("issue")
+    text = "%s: %s is out of line: %s. Issue #%s, for %s: " \
+        "https://github.com/%s/issues/%s" % (
+            PROG, figure, entry.get("why", "see the issue"), number,
+            watch.owner(figure), watch.project.repo, number)
+    if watch.dry_run:
+        watch.out("WOULD NOTIFY %s: %s" % (
+            figure, ", ".join(to for _, to in pending)))
+        return
+    left = []
+    for kind, to in pending:
+        why = send(kind, to, text)
+        if why is None:
+            watch.out("NOTIFIED %s %s of #%s" % (kind, to, number))
+        else:
+            watch.err("%s: telling %s %s of #%s: %s" % (PROG, kind, to,
+                                                        number, why))
+            left.append([kind, to])
+    if left:
+        entry["notify"] = left
+    else:
+        entry.pop("notify", None)
+
+
+def find_issues(token, project, label, call):
+    """{figure: issue} for the open issues labelled `label` that name a
+    figure, the oldest for each; RuntimeError if GitHub can't be read."""
+    status, items = github.paged(
+        token, "/repos/%s/issues?state=open&labels=%s"
+        % (project.repo, urllib.parse.quote(label, safe="")), call=call)
+    if status != 200:
+        raise RuntimeError("GitHub answered %s for the open %s issues"
+                           % (status, label))
+    found = {}
+    for item in sorted(items, key=lambda i: i.get("number", 0)):
+        if "pull_request" in item:
+            continue
+        hit = FIGURE_RE.search(item.get("body") or "")
+        if hit and hit.group(1) in WHAT:
+            found.setdefault(hit.group(1), item)
+    return found
+
+
+def main(argv=None, out=print, err=None, environ=None, now=None,
+         call=github.api_call, sign=github.openssl_sign, stats=None,
+         mint=None, flow=None, send=None, loadavg=os.getloadavg,
+         cache=None,
+         cpus=os.cpu_count):
+    err = err or (lambda line: print(line, file=sys.stderr))
+    environ = os.environ if environ is None else environ
+    parser = argparse.ArgumentParser(prog=PROG,
+                                     description=__doc__.splitlines()[0])
+    parser.add_argument("--dry-run", action="store_true",
+                        help="print what it would do and change nothing")
+    args = parser.parse_args(argv)
+    try:
+        checkout = environ.get("FORGE_CRON_CHECKOUT")
+        project = config.load(None, environ, cwd=os.path.expanduser(
+            checkout) if checkout else None)
+    except config.ConfigError as error:
+        err("NO-CONFIG: %s" % error)
+        return 2
+    if "stats_watch" not in project.data:
+        out("%s: no stats_watch section; nothing is watched" % PROG)
+        return 0
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    watch = Watch(project, now, args.dry_run, out, err)
+    cfg = watch.cfg
+    watched = cfg.get("figures") or {}
+    stats = stats or forge_stats(environ)
+    start = now - watch.window
+    try:
+        window = figures(stats(start, now), cfg["window_hours"], watched)
+        baseline = figures(stats(start - watch.baseline, start),
+                           cfg["baseline_days"] * 24, watched)
+        if any(f in watched for f in FLOW):
+            flow = flow or forge_flow(environ)
+            window.update(flow(start, now))
+            baseline.update(flow(start - watch.baseline, start))
+        if "cache_over_limit" in watched:
+            cache = cache or cache_over(pr_check_log(environ))
+            window.update(cache(start, now))
+            baseline.update(cache(start - watch.baseline, start))
+        shorts = {}
+        for hours in sorted({r["short_hours"] for r in watched.values()
+                             if isinstance(r, dict) and "short_hours" in r}):
+            since = now - datetime.timedelta(hours=hours)
+            shorts[hours] = figures(stats(since, now), hours, watched)
+            if any(f in watched for f in FLOW):
+                shorts[hours].update(flow(since, now))
+            if "cache_over_limit" in watched:
+                shorts[hours].update(cache(since, now))
+    except (RuntimeError, OSError, ValueError,
+            config.ConfigError) as error:
+        err("%s: skipping this hour: %s" % (PROG, error))
+        return 2
+    verdicts, short = {}, {}
+    for figure, rules in watched.items():
+        verdicts[figure] = judge(figure, rules, window[figure],
+                                 baseline[figure], cfg["min_samples"])
+        hours = rules.get("short_hours")
+        if hours:
+            short[figure] = (hours, shorts[hours][figure])
+            verdicts[figure] = worse(verdicts[figure], judge(
+                figure, rules, shorts[hours][figure], baseline[figure],
+                cfg["min_samples"]), hours)
+        out("%s %s: %s" % (verdicts[figure][0].upper(), figure,
+                           verdicts[figure][1]))
+    path = os.path.join(locks.state_dir(project.name, "stats-watch",
+                                        environ), "state.json")
+    saved = state.load(path, {"figures": {}})
+    loads = [sample for sample in saved.get("load") or []
+             if parse_time(sample[0]) > start]
+    try:
+        loads.append([iso(now), round(loadavg()[2], 2)])
+    except (OSError, AttributeError):
+        pass
+    saved["load"] = loads
+    targets = [["agent", to] for to in cfg.get("notify") or []] + \
+        [["room", to] for to in cfg.get("notify_rooms") or []]
+    if targets and send is None and not args.dry_run:
+        send = relay_notifier(project, environ)
+    try:
+        token = (mint or (lambda p, n: github.token(p, n, call, sign)))(
+            project, watch.name)
+        open_issues = find_issues(token, project, cfg["label"], call)
+    except (github.MintError, RuntimeError) as error:
+        err("%s: skipping this hour: %s" % (PROG, error))
+        return 2
+    failed = False
+    for figure, (verdict, why) in verdicts.items():
+        entry = saved["figures"].get(figure) or {}
+        issue = open_issues.get(figure)
+        if issue is None:
+            entry.pop("issue", None)
+        elif entry.get("issue") != issue["number"]:
+            # Filed by an earlier run whose state is gone, or by hand.
+            entry = {"issue": issue["number"],
+                     "told": issue.get("updated_at") or iso(now)}
+        context = contention(figure, window, [l for _, l in loads],
+                             cpus(), cfg["window_hours"])
+        new, ok = act(watch, token, call, figure, verdict, why, entry,
+                      watched[figure], window[figure], baseline[figure],
+                      short.get(figure), context, targets)
+        failed = failed or not ok
+        if new:
+            notify(watch, send, figure, new)
+        if new:
+            saved["figures"][figure] = new
+        else:
+            saved["figures"].pop(figure, None)
+    for figure in list(saved["figures"]):
+        if figure not in watched:
+            saved["figures"].pop(figure)
+    if not args.dry_run:
+        state.save(path, saved)
+    return 2 if failed else 0
+
+
+def act(watch, token, call, figure, verdict, why, entry, rules, window,
+        baseline, short=None, context=None, targets=()):
+    """What one figure's verdict does to its issue: (the figure's new
+    state entry, or {} for none; whether GitHub took every write). A
+    new issue's entry lists `targets`, [kind, address] pairs, under
+    `notify`: who is still to be told of it."""
+    repo, now = watch.project.repo, watch.now
+    say = watch.out
+    would = "WOULD " if watch.dry_run else ""
+    number = entry.get("issue")
+
+    def write(method, path, body, want):
+        if watch.dry_run:
+            return True, {}
+        status, got = github.rest(token, method, path, body, call=call)
+        if status != want:
+            watch.err("%s: %s %s refused: HTTP %s %s" % (
+                PROG, method, path, status,
+                (got or {}).get("message", "") if isinstance(got, dict)
+                else ""))
+            return False, got
+        return True, got
+
+    if verdict == OUT:
+        entry.pop("clear_since", None)
+        if number is None:
+            title = "%s: %s %s" % (PROG, figure, why)
+            ok, got = write("POST", "/repos/%s/issues" % repo, {
+                "title": title,
+                "body": watch.open_body(figure, rules, why, window, baseline,
+                                        short, context),
+                "labels": [watch.cfg["label"], watch.owner_label(figure)]},
+                201)
+            if not ok:
+                return entry, False
+            number = got.get("number")
+            say("%sOPEN %s: %s, for %s" % (would, figure, title,
+                                            watch.owner(figure)))
+            new = {"issue": number, "opened": iso(now), "told": iso(now)}
+            if targets:
+                new.update(notify=[list(t) for t in targets], why=why)
+            return new, True
+        try:
+            due = now - parse_time(entry["told"]) >= watch.remind
+        except (KeyError, TypeError, ValueError):
+            due = True
+        if due:
+            ok, _ = write("POST", "/repos/%s/issues/%d/comments"
+                          % (repo, number), {"body": "\n\n".join([
+                              "Still out of line: %s." % why,
+                              watch.table(figure, window, baseline, short)]
+                              + ([context] if context else [])
+                              + [watch.signature()])}, 201)
+            if not ok:
+                return entry, False
+            say("%sREMIND #%d %s: %s" % (would, number, figure, why))
+            entry["told"] = iso(now)
+        return entry, True
+    if number is None:
+        return {}, True
+    if verdict == UNJUDGED:
+        # Not judged is not in line: a quiet spell doesn't count
+        # towards a clean window.
+        entry.pop("clear_since", None)
+        return entry, True
+    since = entry.get("clear_since") or iso(now)
+    entry["clear_since"] = since
+    if now - parse_time(since) < watch.window:
+        say("IN LINE #%d %s since %s; closes after %d h" % (
+            number, figure, since, watch.cfg["window_hours"]))
+        return entry, True
+    ok, _ = write("POST", "/repos/%s/issues/%d/comments" % (repo, number),
+                  {"body": "\n\n".join([
+                      "Back in line for a whole window (%d h, since %s): "
+                      "%s. Closing." % (watch.cfg["window_hours"], since, why),
+                      watch.table(figure, window, baseline, short),
+                      watch.signature()])}, 201)
+    if ok:
+        ok, _ = write("PATCH", "/repos/%s/issues/%d" % (repo, number),
+                      {"state": "closed", "state_reason": "completed"}, 200)
+    if not ok:
+        return entry, False
+    say("%sCLOSE #%d %s: back in line since %s" % (would, number, figure,
+                                                    since))
+    return {}, True
+
+
+if __name__ == "__main__":
+    sys.exit(main())

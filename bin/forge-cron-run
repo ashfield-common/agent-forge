@@ -10,7 +10,8 @@ Why a wrapper rather than calling the tool from the crontab:
   person's working copy, which sits on whatever branch they last chose)
   to `origin/<default branch>` before the run.
 * **cron's environment is not a login shell.** PATH is set here, in the
-  one wrapper every job goes through: `$FORGE_CRON_PATH` (a host's
+  one wrapper every job goes through: this release's own `bin`, then
+  `$FORGE_CRON_PATH` (a host's
   toolchains, first so they win), then ~/.local/bin and the system
   directories. The caller's PATH is discarded, so a job resolves the
   same binaries whatever fired it.
@@ -22,7 +23,10 @@ TOOL is the project's `tools/TOOL`, or, when it starts `forge-`, this
 installation's own, run with the checkout as its working directory.
 With `$FORGE_CRON_APP` set the job acts as that App: its token is
 minted into GH_TOKEN, and a mint that fails stops the job rather than
-falling back to the host's login.
+falling back to the host's login. The sync's fetch goes as the App
+too, with a token minted from the checkout before the sync and handed
+to git through the environment, never written down; a remote over SSH
+keeps using its key.
 
 **It runs only the pinned agent-forge.** When the checkout has
 `.agent-forge/pin` (a full commit SHA of agent-forge, then anything,
@@ -32,7 +36,17 @@ the sync, so it is the reviewed default branch's. A host left at the
 old commit after a pin bump, or moved ahead of one, stops rather than
 runs code the project didn't approve. Without the file nothing is
 checked. The receiver's ticks run through here, so they are held to
-the pin too.
+the pin too. A job that finds the installation not at the pin, or
+forge-install about to move it (`INSTALL-PENDING`), waits for it
+first, holding none of the installation's lock: `PIN-WAIT: <why>`, then
+`PIN-WAITED <s>` once it is there. Only after `$FORGE_CRON_PIN_WAIT_S`
+(default 600; 0, no wait) does it stop. After a pin bump an hourly or
+daily job that fired before forge-install's next run lost its run
+(agent-forge #262). A job started from a release (`forge-install
+--versions`) that forge-install has since moved the installation off
+can't see the move itself, so it runs the new release's forge-cron-run
+from the start instead (`PIN-MOVED`), dropping its locks: waiting held
+its tool's lock, and every run of that tool, for the whole bound.
 
 **Locks.** Two kinds, taken in this order so no two jobs can each hold
 what the other waits for:
@@ -55,6 +69,11 @@ the old wrapper takes (it must use `flock`); this one then takes that
 file, in the same modes, instead of its own. An old wrapper that holds
 the file exclusively for each whole job is simply waited for, and
 waits in turn.
+
+The header's time is when the job was launched, before any lock. Each
+run also logs `waited=<s>` for the locks and sync, when it starts the
+tool, and `ended <time> ran=<s>` before its `exit=` line, so how long a
+job held the checkout can be read from the log.
 
 The wait is bounded (`$FORGE_CRON_LOCK_WAIT_S`, default 300, one budget
 for every lock), shorter than any job's period, so a waiter gives up
@@ -82,11 +101,20 @@ import time
 HERE = os.path.dirname(os.path.realpath(__file__))
 INSTALL = os.path.dirname(HERE)
 sys.path.insert(0, INSTALL)
-from agent_forge import config, github, locks  # noqa: E402
+from agent_forge import calls, config, github, locks  # noqa: E402
 
 
 class Stop(Exception):
     """The tool won't run; the message is the log line."""
+
+
+class NotYet(Stop):
+    """The installation isn't at the pin yet, or forge-install is about to
+    move it: worth waiting for (agent-forge #262)."""
+
+
+# How often a job waiting for forge-install looks again.
+PIN_POLL_S = 10
 
 
 def now():
@@ -120,7 +148,14 @@ def cron_env(environ):
     """The environment every job runs with."""
     env = dict(environ)
     home = env.get("HOME") or os.path.expanduser("~")
-    parts = [p for p in env.get("FORGE_CRON_PATH", "").split(":") if p]
+    # This release's own tools first: a tool a job runs by name (a
+    # gate's forge-commit-identity) must come from the release the job
+    # started on, not through ~/.local/bin and the installation's
+    # symlink, which forge-install --versions may move meanwhile.
+    # Then, ahead of everything, libexec's `gh`, which notes each call in
+    # the tally (agent_forge/calls.py, #736) and execs the real one.
+    parts = [os.path.join(INSTALL, "libexec"), HERE]
+    parts += [p for p in env.get("FORGE_CRON_PATH", "").split(":") if p]
     parts += [os.path.join(home, ".local", "bin"), "/usr/local/bin",
               "/usr/bin", "/bin"]
     env["HOME"] = home
@@ -138,14 +173,76 @@ def branch_of(repo):
         return "main"
 
 
-def fetch(repo, branch, write, retry_s, nap=time.sleep):
-    got = git(repo, "fetch", "-q", "origin", branch)
+# A credential helper that answers git's `get` with the token in
+# FORGE_CRON_FETCH_TOKEN, so the fetch goes as $FORGE_CRON_APP without
+# the token touching the disk or the command line (agent-forge #612).
+FETCH_HELPER = ('!f() { test "$1" = get || exit 0; '
+                'echo username=x-access-token; '
+                'echo "password=$FORGE_CRON_FETCH_TOKEN"; }; f')
+
+
+def fetch_env(env, token):
+    """`env` with `token` as the only credential git may use: an empty
+    helper first clears any a broader scope set, then FETCH_HELPER. A
+    remote over SSH never asks, so its deploy key goes on working."""
+    out = dict(env)
+    n = int(out.get("GIT_CONFIG_COUNT", "0") or 0)
+    for value in ("", FETCH_HELPER):
+        out["GIT_CONFIG_KEY_%d" % n] = "credential.https://github.com.helper"
+        out["GIT_CONFIG_VALUE_%d" % n] = value
+        n += 1
+    out["GIT_CONFIG_COUNT"] = str(n)
+    out["FORGE_CRON_FETCH_TOKEN"] = token
+    return out
+
+
+# A ref under one of these is a tool's own cache of something it fetches
+# again (forge-merger's refs/agent-forge-merger/pr/N, for one), so one
+# that points at an object the checkout doesn't have can be dropped. Git
+# refuses every fetch while such a ref exists ("fatal: bad object"), and
+# on 2026-12-03 one stopped a Merger for 32 minutes (issue 724). Refs
+# outside these, branches and tags, are never dropped.
+CACHE_REFS = ("refs/agent-forge-",)
+MAX_BAD_REFS = 20
+BAD_OBJECT = re.compile(r"fatal: bad object (refs/\S+)")
+
+
+def bad_cache_ref(text):
+    """The tool-cache ref a failed fetch's `text` blames, or None."""
+    found = BAD_OBJECT.search(text)
+    if found and found.group(1).startswith(CACHE_REFS):
+        return found.group(1)
+    return None
+
+
+def fetch(repo, branch, write, retry_s, nap=time.sleep, token=None):
+    def run():
+        if token is None:
+            return git(repo, "fetch", "-q", "origin", branch)
+        return subprocess.run(["git", "-C", repo, "fetch", "-q", "origin",
+                               branch], capture_output=True, text=True,
+                              env=fetch_env(GIT_ENV[0], token))
+    got = run()
     text = (got.stdout + got.stderr).strip()
     if got.returncode != 0 and "cannot lock ref" in text:
         write(text)
         write("RETRY: fetch lost a race for a ref; again in %ss" % retry_s)
         nap(retry_s)
-        got = git(repo, "fetch", "-q", "origin", branch)
+        got = run()
+        text = (got.stdout + got.stderr).strip()
+    dropped = set()
+    while got.returncode != 0 and len(dropped) < MAX_BAD_REFS:
+        ref = bad_cache_ref(text)
+        if ref is None or ref in dropped:
+            break
+        write(text)
+        if git(repo, "update-ref", "--no-deref", "-d", ref).returncode != 0:
+            break
+        dropped.add(ref)
+        write("DROPPED-BAD-REF: %s pointed at an object the checkout "
+              "doesn't have; a tool's own cache, so dropped and fetched "
+              "again" % ref)
+        got = run()
         text = (got.stdout + got.stderr).strip()
     if text:
         write(text)
@@ -188,6 +285,22 @@ PIN_NAME = os.path.join(config.CONFIG_DIR, "pin")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
+def moved_release(install):
+    """With `forge-install --versions` (designs/0015), the release the
+    installation's link now names, when it isn't `install`, the release
+    this run started from; else None. A run started from a release just
+    before forge-install moved the link can never see the move itself:
+    its own release never changes."""
+    parent = os.path.dirname(os.path.realpath(install))
+    if not parent.endswith(".d"):
+        return None
+    link = parent[:-len(".d")]
+    if not os.path.islink(link):
+        return None
+    now = os.path.realpath(link)
+    return now if now != os.path.realpath(install) else None
+
+
 def check_pin(repo, install):
     """Raise Stop unless `install` is at the commit `repo`'s pin names;
     nothing to check when it has no pin."""
@@ -209,13 +322,145 @@ def check_pin(repo, install):
         raise Stop("PIN-MISMATCH: %s isn't a git checkout, so its commit "
                    "can't be held to the pin %s" % (install, pin[:12]))
     if head != pin:
-        raise Stop("PIN-MISMATCH: agent-forge here is at %s, and %s pins %s;"
+        raise NotYet("PIN-MISMATCH: agent-forge here is at %s, and %s pins %s;"
                    " nothing runs until the installation is at the pin"
                    % (head[:12], PIN_NAME, pin[:12]))
 
 
+
+GEN_LOCK = ".lock"
+# What a tool is told about the generation it runs in, beside
+# FORGE_CRON_CHECKOUT (which names the generation itself).
+GENERATION = "FORGE_CRON_GENERATION"
+BASE = "FORGE_CRON_BASE"
+
+
+def generation(repo, gens, sha, deadline, clock=time.monotonic,
+               nap=time.sleep):
+    """(path, handle): the generation of `repo` at commit `sha`, a
+    worktree of it at `gens`/<sha>, made the first time any job wants
+    it, with its lock held shared for the caller's run. Raises Stop when
+    it can't be made or locked in time."""
+    os.makedirs(gens, exist_ok=True)
+    path = os.path.join(gens, sha)
+    while True:
+        if not os.path.isdir(path):
+            maker = open(os.path.join(gens, ".make" + GEN_LOCK), "a")
+            try:
+                if not lock(maker, True, deadline, clock, nap):
+                    raise Stop("LOCK-TIMEOUT: another job was making a "
+                               "generation")
+                if not os.path.isdir(path):
+                    temp = path + ".new"
+                    if os.path.exists(temp):
+                        git(repo, "worktree", "remove", "--force", temp)
+                        subprocess.run(["rm", "-rf", temp])
+                    git(repo, "worktree", "prune")
+                    got = git(repo, "worktree", "add", "-q", "--detach",
+                              temp, sha)
+                    if got.returncode != 0:
+                        raise Stop("SYNC-FAILED: worktree add: %s"
+                                   % got.stderr.strip())
+                    # Moved by git, not renamed behind its back: git's
+                    # record of a renamed worktree still names `.new`,
+                    # so the next `worktree prune` (this function's own,
+                    # above, when the next generation is made) deleted
+                    # the record of the live one, and every job in it ran
+                    # with no checkout (2026-11-11, 44 runs).
+                    got = git(repo, "worktree", "move", temp, path)
+                    if got.returncode != 0:
+                        raise Stop("SYNC-FAILED: worktree move: %s"
+                                   % got.stderr.strip())
+                elif not sound(path, sha):
+                    remake(repo, path, sha)
+            finally:
+                maker.close()
+        elif not sound(path, sha):
+            maker = open(os.path.join(gens, ".make" + GEN_LOCK), "a")
+            try:
+                if not lock(maker, True, deadline, clock, nap):
+                    raise Stop("LOCK-TIMEOUT: another job was making a "
+                               "generation")
+                if os.path.isdir(path) and not sound(path, sha):
+                    remake(repo, path, sha)
+            finally:
+                maker.close()
+        handle = open(path + GEN_LOCK, "a")
+        if not lock(handle, False, deadline, clock, nap):
+            handle.close()
+            raise Stop("LOCK-TIMEOUT: generation %s was being removed"
+                       % sha[:10])
+        if os.path.isdir(path):
+            return path, handle
+        # Removed between the look and the lock: make it again.
+        handle.close()
+
+
+def sound(path, sha):
+    """Whether git sees the generation at `path` as a checkout of `sha`."""
+    got = subprocess.run(["git", "-C", path, "rev-parse", "HEAD"],
+                         capture_output=True, text=True)
+    return got.returncode == 0 and got.stdout.strip() == sha
+
+
+def remake(repo, path, sha):
+    """Make a generation git has lost track of sound again: `worktree
+    repair` when only its record's path is wrong (one renamed into
+    place before agent-forge #305), else it is made afresh. Under the
+    make lock."""
+    git(repo, "worktree", "repair", path)
+    if sound(path, sha):
+        return
+    subprocess.run(["rm", "-rf", path])
+    git(repo, "worktree", "prune")
+    got = git(repo, "worktree", "add", "-q", "--detach", path, sha)
+    if got.returncode != 0:
+        raise Stop("SYNC-FAILED: worktree add: %s" % got.stderr.strip())
+
+
+def prune_generations(repo, gens, keep):
+    """Remove every generation but `keep` that no job holds: each one's
+    lock is tried exclusively, never waited for."""
+    try:
+        names = os.listdir(gens)
+    except FileNotFoundError:
+        return
+    for name in names:
+        path = os.path.join(gens, name)
+        if name == keep or name.endswith(GEN_LOCK) or name.startswith(".") \
+                or name.endswith(".new") or not os.path.isdir(path):
+            continue
+        with open(path + GEN_LOCK, "a") as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                continue
+            got = git(repo, "worktree", "remove", "--force", path)
+            if got.returncode != 0 and os.path.isdir(path):
+                subprocess.run(["rm", "-rf", path])
+                git(repo, "worktree", "prune")
+            try:
+                os.unlink(path + GEN_LOCK)
+            except FileNotFoundError:
+                pass
+
+
+def refresh_base(repo, branch, logdir, key):
+    """Bring the checkout itself up to date when no other job is doing
+    it, for what reads it outside a job (forge-install's pin). Never
+    waited for: the jobs run in generations, not here."""
+    with open(os.path.join(logdir, ".forge-cron.%s.base.lock" % key),
+              "a") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return
+        if not current(repo, branch):
+            git(repo, "reset", "-q", "--hard", "origin/" + branch)
+
+
 def main(argv=None, environ=None, mint=default_mint, clock=time.monotonic,
-         nap=time.sleep, err=None, install=INSTALL):
+         nap=time.sleep, err=None, install=INSTALL, execute=os.execv):
     argv = sys.argv[1:] if argv is None else argv
     environ = os.environ if environ is None else environ
     err = err or (lambda line: print(line, file=sys.stderr))
@@ -226,6 +471,10 @@ def main(argv=None, environ=None, mint=default_mint, clock=time.monotonic,
     env = cron_env(environ)
     GIT_ENV[0] = env
     repo = os.path.expanduser(environ.get("FORGE_CRON_CHECKOUT", ""))
+    if repo and environ.get(BASE) and environ.get(GENERATION) == repo:
+        # Started from a job in a generation: the checkout is the one
+        # that generation was made from.
+        repo = environ[BASE]
     if not repo:
         err("forge-cron-run: set FORGE_CRON_CHECKOUT to the project's cron "
             "checkout")
@@ -234,12 +483,22 @@ def main(argv=None, environ=None, mint=default_mint, clock=time.monotonic,
                                 or os.path.join(env["HOME"], "cron-logs"))
     wait = float(environ.get("FORGE_CRON_LOCK_WAIT_S", "300"))
     retry_s = float(environ.get("FORGE_CRON_FETCH_RETRY_S", "5"))
+    pin_wait = float(environ.get("FORGE_CRON_PIN_WAIT_S", "600"))
     os.makedirs(logdir, exist_ok=True)
     name = os.path.basename(tool)
+    # The call tally (#736): every GitHub call the job makes, by tool.
+    env[calls.LOG_DIR_ENV] = logdir
+    env[calls.TOOL_ENV] = name
+    calls.prune(logdir)
     log_path = os.path.join(logdir, name + ".log")
     key = re.sub(r"[^A-Za-z0-9_.-]", "_", os.path.realpath(repo).strip("/"))
     wanted = os.path.join(logdir, ".forge-cron.%s.sync-wanted" % key)
-    deadline = clock() + wait
+    gens = None if environ.get("FORGE_CRON_GENERATIONS", "1") == "0" else \
+        os.path.expanduser(environ.get("FORGE_CRON_GEN_DIR")
+                           or os.path.realpath(repo).rstrip("/") + ".gen")
+    here = repo
+    begun = clock()
+    deadline = begun + wait
     header = "=== %s %s ===" % (now(), " ".join([tool] + args))
 
     log = open(log_path, "a")
@@ -264,7 +523,7 @@ def main(argv=None, environ=None, mint=default_mint, clock=time.monotonic,
     try:
         if not lock(tool_lock, True, deadline, clock, nap):
             return give_up("another %s run held its own lock" % name)
-        exclusive = os.path.exists(wanted)
+        exclusive = not gens and os.path.exists(wanted)
         if not lock(repo_lock, exclusive, deadline, clock, nap):
             return give_up("another job held the checkout's lock")
         write(header)
@@ -275,15 +534,36 @@ def main(argv=None, environ=None, mint=default_mint, clock=time.monotonic,
                            "job runs from it. Clone the project there."
                            % repo)
             branch = branch_of(repo)
-            fetch(repo, branch, write, retry_s, nap)
-            if not exclusive and not current(repo, branch):
+            app = environ.get("FORGE_CRON_APP")
+            token = None
+            if app:
+                # Minted from the checkout as it is, before the sync, so
+                # the fetch goes as the App too (#612). A failure here
+                # only costs the fetch its token: the mint after the
+                # sync still stops the job if it fails.
+                try:
+                    token = mint(repo, app)
+                except (config.ConfigError, github.MintError) as e:
+                    write("FETCH-UNAUTHENTICATED: no token for %s before "
+                          "the sync (%s); fetching without it" % (app, e))
+            fetch(repo, branch, write, retry_s, nap, token)
+            if gens:
+                sha = git(repo, "rev-parse", "origin/" + branch) \
+                    .stdout.strip()
+                if not SHA_RE.match(sha):
+                    raise Stop("SYNC-FAILED: no origin/%s" % branch)
+                refresh_base(repo, branch, logdir, key)
+                here, gen_lock = generation(repo, gens, sha, deadline,
+                                            clock, nap)
+                handles.append(gen_lock)
+            elif not exclusive and not current(repo, branch):
                 open(wanted, "w").close()
                 fcntl.flock(repo_lock, fcntl.LOCK_UN)
                 exclusive = True
                 if not lock(repo_lock, True, deadline, clock, nap):
                     return give_up("another job held the checkout's lock")
-                fetch(repo, branch, write, retry_s, nap)
-            if exclusive:
+                fetch(repo, branch, write, retry_s, nap, token)
+            if exclusive and not gens:
                 got = git(repo, "reset", "-q", "--hard", "origin/" + branch)
                 if got.returncode != 0:
                     write(got.stderr.strip())
@@ -296,21 +576,61 @@ def main(argv=None, environ=None, mint=default_mint, clock=time.monotonic,
                 fcntl.flock(repo_lock, fcntl.LOCK_UN)
                 if not lock(repo_lock, False, deadline, clock, nap):
                     return give_up("another job held the checkout's lock")
-            write("at %s" % git(repo, "rev-parse", "--short",
+            write("at %s" % git(here, "rev-parse", "--short",
                                 "HEAD").stdout.strip())
-            if locks.install_wanted(install):
-                raise Stop("INSTALL-PENDING: forge-install is waiting to "
-                           "move %s; nothing new starts until it has"
-                           % install)
-            install_lock = open(locks.install_lock_path(install), "a")
-            handles.append(install_lock)
-            if not lock(install_lock, False, deadline, clock, nap):
-                return give_up("forge-install held the installation's lock")
-            check_pin(repo, install)
-            path = tool_path(repo, tool)
+            # A pin bump, or an install under way: wait for forge-install,
+            # holding neither the installation's lock nor anything it
+            # waits for, rather than lose this run (agent-forge #262).
+            pin_deadline = None
+            while True:
+                try:
+                    if locks.install_wanted(install):
+                        raise NotYet("INSTALL-PENDING: forge-install is "
+                                     "waiting to move %s; nothing new "
+                                     "starts until it has" % install)
+                    install_lock = open(locks.install_lock_path(install), "a")
+                    if not lock(install_lock, False,
+                                max(deadline, clock()) if pin_deadline
+                                else deadline, clock, nap):
+                        install_lock.close()
+                        return give_up("forge-install held the "
+                                       "installation's lock")
+                    try:
+                        check_pin(here, install)
+                    except Stop:
+                        install_lock.close()
+                        raise
+                    handles.append(install_lock)
+                    break
+                except NotYet as e:
+                    moved = moved_release(install)
+                    if moved is not None:
+                        # Run the release forge-install moved to, from the
+                        # start; this one's locks go with its descriptors
+                        # (none is inheritable), so nothing waits on it.
+                        write("PIN-MOVED: %s; running %s instead"
+                              % (e, moved))
+                        launcher = os.path.join(moved, "bin",
+                                                "forge-cron-run")
+                        log.close()
+                        execute(sys.executable,
+                                [sys.executable, launcher] + argv)
+                        return 0
+                    if pin_deadline is None:
+                        pin_deadline = clock() + pin_wait
+                        waiting_since = clock()
+                        if pin_wait > 0:
+                            write("PIN-WAIT: %s; waiting up to %gs for "
+                                  "forge-install" % (e, pin_wait))
+                    if clock() >= pin_deadline:
+                        raise
+                    nap(PIN_POLL_S)
+            if pin_deadline is not None:
+                write("PIN-WAITED %ds" % (clock() - waiting_since))
+            path = tool_path(here, tool)
             app = environ.get("FORGE_CRON_APP")
             if app:
-                mint_into(env, app, repo, mint)
+                mint_into(env, app, here, mint)
                 write("as %s" % app)
         except Stop as e:
             write(str(e))
@@ -322,12 +642,32 @@ def main(argv=None, environ=None, mint=default_mint, clock=time.monotonic,
         # (a worker outlives its tick), so no part of the job runs on a
         # release other than the one it was started on.
         env[locks.INSTALL_LOCK_FD] = str(install_lock.fileno())
-        rc = subprocess.call([path] + args, cwd=repo, env=env, stdout=log,
+        ready = clock()
+        write("waited=%ds" % (ready - begun))
+        fds = (install_lock.fileno(),)
+        if gens:
+            # The tool reads its checkout as this generation; a job it
+            # chains through forge-cron-run (pr-check's next tick) is
+            # mapped back to the checkout itself, and the generation's
+            # lock goes with the tool to anything that outlives it.
+            env["FORGE_CRON_CHECKOUT"] = here
+            env[GENERATION] = here
+            env[BASE] = repo
+            env[locks.GEN_LOCK_FD] = str(gen_lock.fileno())
+            fds += (gen_lock.fileno(),)
+        rc = subprocess.call([path] + args, cwd=here, env=env, stdout=log,
                              stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                             close_fds=True, pass_fds=(install_lock.fileno(),))
+                             close_fds=True, pass_fds=fds)
         if rc < 0:
             rc = 128 - rc   # killed by a signal, as a shell reports it
+        write("ended %s ran=%ds" % (now(), clock() - ready))
         write("exit=%d" % rc)
+        if gens:
+            for handle in handles:
+                handle.close()
+            handles.clear()
+            newest = git(repo, "rev-parse", "origin/" + branch).stdout.strip()
+            prune_generations(repo, gens, newest)
         return rc
     finally:
         for handle in handles + [repo_lock, tool_lock, log]:

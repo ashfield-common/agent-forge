@@ -11,8 +11,9 @@ import fcntl
 import os
 
 
-def state_dir(project, tool, environ=None):
-    """~/.local/state/agent-forge/<project>/<tool>, created. FORGE_STATE_DIR
+def state_dir(project, tool, environ=None, create=True):
+    """~/.local/state/agent-forge/<project>/<tool>, created unless
+    `create` is false (a tool reading another's state). FORGE_STATE_DIR
     moves the root (tests, and hosts that keep state elsewhere). The home
     directory is `environ`'s HOME, so a caller's environment is honoured
     whole."""
@@ -22,7 +23,8 @@ def state_dir(project, tool, environ=None):
         environ.get("XDG_STATE_HOME") or os.path.join(home, ".local", "state"),
         "agent-forge")
     path = os.path.join(root, project, tool)
-    os.makedirs(path, exist_ok=True)
+    if create:
+        os.makedirs(path, exist_ok=True)
     return path
 
 
@@ -136,3 +138,25 @@ def inherited_install_lock(environ=None):
     except (ValueError, OSError):
         return None
     return fd
+
+
+# forge-cron-run's generation lock (agent-forge #297), handed to the tool
+# like the installation's, so a worker that outlives its tick keeps the
+# generation it runs from.
+GEN_LOCK_FD = "FORGE_CRON_GEN_LOCK_FD"
+
+
+def inherited_fds(environ=None):
+    """Every lock descriptor this process was handed to pass on to a
+    process it starts: the installation's and the generation's, those
+    that are open."""
+    environ = os.environ if environ is None else environ
+    fds = []
+    for name in (INSTALL_LOCK_FD, GEN_LOCK_FD):
+        try:
+            fd = int(environ.get(name, ""))
+            os.fstat(fd)
+        except (ValueError, OSError):
+            continue
+        fds.append(fd)
+    return tuple(fds)

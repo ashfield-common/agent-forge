@@ -104,6 +104,10 @@ class Brief(Checkout):
                      "#18 issue", "#22 PR", "#9 issue Status:waiting-owner"):
             self.assertIn(want, ctx)
 
+    def test_the_brief_says_times_are_utc(self):
+        ctx = self.context()[1]["additionalContext"]
+        self.assertIn("Times are UTC, written with a Z", ctx)
+
     def test_the_agents_own_role_follows(self):
         ctx = self.context()[1]["additionalContext"]
         self.assertIn("Your role (docs/roles.md, ## LeadDev):", ctx)
@@ -126,6 +130,17 @@ class Brief(Checkout):
         self.assertEqual(mod.role_of("B", handle.name), "B's.")
         self.assertIsNone(mod.role_of("C", handle.name))
         self.assertIsNone(mod.role_of("A", "/nonexistent/roles.md"))
+
+    def test_one_section_briefs_the_agents_it_names(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".md",
+                                         delete=False) as handle:
+            handle.write("# Roles\n\n## A, A2\n\nA's brief.\n\n## AB\n\n"
+                         "AB's.\n")
+        self.addCleanup(os.unlink, handle.name)
+        self.assertEqual(mod.role_of("A", handle.name), "A's brief.")
+        self.assertEqual(mod.role_of("A2", handle.name), "A's brief.")
+        self.assertEqual(mod.role_of("AB", handle.name), "AB's.")
+        self.assertIsNone(mod.role_of("A, A2", handle.name))
 
     def test_no_section_says_so(self):
         text = mod.brief("startup", "Nobody", [], role=None)
@@ -157,6 +172,15 @@ class Brief(Checkout):
                 "additionalContext"]
             self.assertIn("forge-worktree-identity", ctx)
             self.assertEqual(calls, [], "no name, so no listing")
+
+    def test_an_unstamped_worktree_is_told_the_projects_own_command(self):
+        self.data.setdefault("session_start", {})["identity_command"] = \
+            "tools/widget-worktree-identity"
+        self.write_config()
+        ctx = self.context(run=fake_run(name=None))[1]["additionalContext"]
+        self.assertIn("Run tools/widget-worktree-identity <YourName> first.",
+                      ctx)
+        self.assertNotIn("forge-worktree-identity", ctx)
 
     def test_a_configured_unattributed_name_is_unstamped_too(self):
         self.data["identity"]["unattributed_name"] = "Nobody Yet"
@@ -242,6 +266,50 @@ class Brief(Checkout):
                                   environ=self.environ,
                                   call=fake_call(ISSUES)), 0)
         self.assertIn("SessionStart", out.getvalue())
+
+
+class SkipLabels(Checkout):
+    """session_start.skip_labels leaves machinery items out, and says so."""
+
+    MARKED = ISSUES + [
+        {"number": 30, "title": "nightly job heartbeat",
+         "labels": [{"name": "Owner:LeadDev"}, {"name": "Heartbeat"}]},
+        {"number": 31, "title": "review job heartbeat",
+         "labels": [{"name": "Heartbeat"}]},
+    ]
+
+    def test_every_item_is_listed_without_the_key(self):
+        ctx = self.context(call=fake_call(self.MARKED))[1]["additionalContext"]
+        self.assertIn("#30 issue", ctx)
+        self.assertNotIn("not listed", ctx)
+
+    def test_a_skip_label_leaves_its_items_out_and_counts_them(self):
+        self.data["session_start"] = {"skip_labels": ["Heartbeat"]}
+        self.write_config()
+        ctx = self.context(call=fake_call(self.MARKED))[1]["additionalContext"]
+        self.assertIn("#18 issue", ctx)
+        self.assertNotIn("#30", ctx)
+        self.assertNotIn("#31", ctx)
+        self.assertIn("2 more not listed", ctx)
+
+    def test_only_skipped_items_reads_as_none_listed_and_says_why(self):
+        self.data["session_start"] = {"skip_labels": ["Heartbeat"]}
+        self.write_config()
+        only = self.MARKED[3:]
+        ctx = self.context(call=fake_call(only))[1]["additionalContext"]
+        self.assertIn("You own no open items", ctx)
+        self.assertIn("2 more not listed", ctx)
+
+    def test_the_config_check_refuses_a_bad_list(self):
+        from agent_forge import config
+        for bad in ({"skip_labels": "Heartbeat"}, {"skip_labels": [""]},
+                    {"skip_labels": [3]}, {"other": []}):
+            data = example()
+            data["session_start"] = bad
+            self.assertTrue(config.check(data), bad)
+        data = example()
+        data["session_start"] = {"skip_labels": ["Heartbeat"]}
+        self.assertEqual(config.check(data), [])
 
 
 class EndToEnd(unittest.TestCase):

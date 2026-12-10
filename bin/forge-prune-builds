@@ -1,0 +1,1798 @@
+#!/usr/bin/env python3
+"""Clear the build output of worktrees nobody is using (designs/0016).
+
+Agents work in a git worktree per task, and each builds its own cache
+(a Rust `target/` is 10 to 30 GB) that nothing removes when the task
+ends. This deletes such caches, and only them: a directory is a
+candidate only if it carries a valid CACHEDIR.TAG, which Cargo writes
+into every `target/` it creates, or is a Cargo profile directory
+(`debug/` or `release/` holding `.fingerprint/` or `.cargo-lock`) in an
+untagged directory (designs/0041, second amendment). Cargo doesn't tag
+a `target/` that something else created first, such as a nested
+build's CARGO_TARGET_DIR=target/vet-wasm, and then only the nested one
+carries a tag. Source, git data and anything written by hand are never
+touched, so a wrong decision costs one rebuild.
+
+A cache directory is cleared only when ALL of these hold:
+
+  1. no process has its working directory, or a file open, inside the
+     worktree;
+  2. every Cargo build lock in it can be taken without waiting;
+  3. no FILE in it was read or written for N hours (newest atime and
+     mtime of files; directories' times, and the tag file's, are
+     updated by scans like this one, so they are not evidence). N is --merged-hours when the
+     worktree's branch heads a merged or closed pull request, else
+     --idle-hours, including when that can't be read.
+
+The two thresholds guard each other: a merged pull request is not
+proof that a worktree is finished (agents reuse them), and with
+`relatime` a file's atime may be up to a day stale, which the longer
+threshold allows for.
+
+Each worktree is a directory directly under a --root (for example the
+supervisor's agents directory) that has a `.git`. The pull-request
+state is read from the configuration's repository, with the read token
+forge-config's other tools use; without a configuration, every
+worktree is judged by --idle-hours.
+
+Designs/0041 adds, each off unless given:
+
+  --high-water / --low-water PCT: when a root's filesystem is at least
+     --high-water percent used after the normal pass, more is cleared:
+     any cache that passes rules 1 and 2, whatever its idle time, least
+     recently used first, until the filesystem is under --low-water. A
+     cache used in the last --pressure-floor-hours (default 1) is kept,
+     and each one so kept is logged.
+  --live-trim-hours H: if that wasn't enough, the caches in use, of
+     worktrees and shared ones, are trimmed too, the one with most to give first, until the
+     filesystem is under --low-water. Rule 1 keeps a whole cache from a
+     live session, which is when it grows: each re-link leaves another
+     copy of a test binary, and nothing else removes them. So this takes
+     only what a build no longer needs: under each `deps` directory the
+     files, and under each `incremental` directory the whole sessions,
+     neither read nor written for H hours and not open. Rule 2 still
+     holds, so a running build is never touched. Cargo rebuilds what is
+     missing, so a wrong guess costs a rebuild. Caches nothing is
+     using but the floor kept are trimmed the same way.
+     If the filesystem is still at --high-water after all that, the
+     caches the floor kept are cleared too, least recently used first,
+     until it is under --low-water: nothing is using them (rule 1) and
+     no build holds their locks (rule 2), and a full disk fails every
+     build on the host.
+  --alert-percent PCT (default 97, with --high-water): a filesystem
+     still at least this full when the run ends is reported on stderr,
+     and, with --alert-to NAME (an agent or an XMPP address; repeatable),
+     told to each through the relay (the configuration's `relay`), at
+     most once an hour (designs/0041, second amendment).
+  --every-minutes N: a run that finds every root under --high-water,
+     with the last full scan less than N minutes ago, exits at once,
+     so cron can run this every few minutes cheaply.
+  --shared DIR: the tagged directories in DIR, down to the same depth
+     as in a worktree, are caches shared between worktrees (a Cargo
+     CARGO_TARGET_DIR, or one per build kind beneath a directory of
+     them). A worktree under DIR is not searched. They are judged by
+     --idle-hours alone, and are in use also while a process's
+     environment names them, or a directory above them, as
+     CARGO_TARGET_DIR. One in use is trimmed by --live-trim-hours as a
+     live worktree's cache is.
+
+Caches outside the worktrees (designs/0041, third amendment; off
+unless given, and only with --high-water):
+
+  --stray DIR (repeatable), typically the agents' home: if a
+     filesystem is still at --high-water after the passes above, the
+     stray pass searches each --stray directory on it for Cargo's
+     build output only: a Cargo profile directory, or a target whose
+     CACHEDIR.TAG Cargo wrote ("created by cargo") and which holds a
+     `.rustc_info.json` or a profile directory. Any other tagged
+     directory (uv tags all of ~/.cache/uv) and any `node_modules` is
+     left alone. The search goes at most --stray-depth levels down
+     (default 6), never follows a link or leaves the filesystem, and
+     doesn't enter a cache, a `.git`, a `node_modules`, a Cargo home,
+     a --root or a --shared. A cache is cleared only if nothing has its
+     cwd or a file open in the directory that holds it (its checkout),
+     no process names it as CARGO_TARGET_DIR, and its Cargo locks are
+     free; least recently used first, until under --low-water. The
+     floor holds for them, and gives way last as above. Each is logged
+     `STRAY-CLEARED <path> <size> <age> in <holder>` and, with
+     --alert-to, listed in the run's alert, which goes only to those
+     names. It refuses to run as root, and a --stray directory owned by
+     another user is not searched.
+
+Trimming by age (off unless given):
+
+  --aged-cache DIR: DIR is a cache that keeps entries rather than a
+     build per directory, and carries no CACHEDIR.TAG (a Go build cache,
+     GOCACHE, is one). Every FILE under it neither read nor written for
+     --aged-days days (default 5: the age Go's own trim uses) is
+     deleted, whatever the disk use; directories are kept, since the
+     cache's owner creates its layout once and expects it. The walk
+     never follows a symbolic link, and a link is judged as a file by
+     its own times, so nothing outside DIR is ever touched. A cache
+     loses only entries old enough to be rebuilt cheaply.
+
+Removing finished worktrees (designs/0075; off unless given):
+
+  --remove-worktrees DAYS: after the cache passes, each linked worktree
+     directly under a --root (a directory whose `.git` is a file; never
+     a main checkout, a link, or anything outside the roots) is removed
+     with `git worktree remove`, never --force, when ALL of these hold:
+       1. no file in it, git data excluded, was read or written for
+          DAYS days (the atime of .gitignore and .gitattributes, which
+          the pass's own `git status` reads, is not counted);
+       2. no process has its working directory or a file open inside
+          it, and git doesn't list it `locked`;
+       3. it is clean: no merge, rebase, cherry-pick, revert or bisect
+          under way, and `git status --porcelain --untracked-files=all
+          --ignored` shows nothing but ignored files inside build output
+          the cache pass would clear (a valid CACHEDIR.TAG, or a Cargo
+          profile directory);
+       4. no agent in the supervisor's records works in it, running,
+          idle, stopped or retired (`<id>.json` beside `<id>.worktree`
+          in each --root and in the supervisor's AGENTS_ROOT);
+       5. after a fetch, HEAD is on a remote-tracking branch, or the
+          tree's branch heads a merged pull request whose merge commit's
+          patch-id is that of the tree's own change since it forked.
+     Oldest first; with --high-water, only on a filesystem at least that
+     full, and until it is under --low-water. A branch the tree had out
+     is left alone. A --root that is, holds or is inside the cron
+     checkout or agent-forge's state directory (the check slots) is
+     refused. One line sums it up: removed, left dirty, left unpushed,
+     left live, refused.
+  --report-dirty FILE: also write the dirty worktrees it left, grouped
+     by the agent the supervisor records for each, else by name prefix.
+
+Exit status:
+
+    0   the scan finished (whatever it cleared or kept)
+    2   bad arguments, or a --root could not be read
+"""
+
+import argparse
+import errno
+import fcntl
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import socket
+import shutil
+import subprocess
+import sys
+import time
+import urllib.parse
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+from agent_forge import config, github, proc  # noqa: E402
+
+PROG = "forge-prune-builds"
+
+# The Cache Directory Tagging Specification's signature line.
+TAG = "CACHEDIR.TAG"
+SIGNATURE = b"Signature: 8a477f597d28d172789f06886806bc55"
+# How deep below a worktree a cache directory may sit (target/,
+# desktop/target/, crates/x/target/).
+CACHE_DEPTH = 3
+# The lock files Cargo holds while it builds, in each profile directory
+# (debug/, release/) and each target's (wasm32-unknown-unknown/debug/).
+CARGO_LOCKS = (".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock")
+# Cargo's profile directories, and what marks one as Cargo's.
+CARGO_PROFILES = ("debug", "release")
+LOCK_DEPTH = 2
+PRUNING = ".forge-pruning"
+# --stray: what marks a CACHEDIR.TAG as Cargo's (its comment line), and
+# what besides a profile marks a tagged directory as a Cargo target.
+CARGO_TAG_MARK = b"created by cargo"
+RUSTC_INFO = ".rustc_info.json"
+STRAY_DEPTH = 6
+# Never entered by the stray search.
+STRAY_SKIP = (".git", "node_modules")
+# --alert-to: how often the same roots' alert is sent again.
+ALERT_EVERY_S = 3600
+BIN = os.path.dirname(os.path.realpath(__file__))
+
+
+def is_cache_dir(path):
+    """True if `path` holds a CACHEDIR.TAG that starts with the signature."""
+    try:
+        with open(os.path.join(path, TAG), "rb") as handle:
+            return handle.read(len(SIGNATURE)) == SIGNATURE
+    except OSError:
+        return False
+
+
+# What marks Cargo's own home (~/.cargo, $CARGO_HOME). Cargo tags its
+# registry/ and git/ caches with CACHEDIR.TAG, but rustc reads the
+# dependencies' sources there through a whole compile with no lock
+# held, so clearing them breaks running builds. A Cargo home is never
+# a cache to prune, whatever its age or the disk pressure.
+CARGO_HOME_MARKS = (".package-cache", ".global-cache", ".crates.toml")
+
+
+def is_cargo_home(path):
+    """True if `path` is a Cargo home: named `.cargo`, the directory
+    $CARGO_HOME names, or holding Cargo's own lock or index files."""
+    if os.path.basename(path.rstrip("/")) == ".cargo":
+        return True
+    home = os.environ.get("CARGO_HOME")
+    if home and os.path.realpath(home) == os.path.realpath(path):
+        return True
+    return any(os.path.exists(os.path.join(path, m))
+               for m in CARGO_HOME_MARKS)
+
+
+def is_cargo_profile(path):
+    """True if `path` is a Cargo profile directory: named `debug` or
+    `release`, holding a `.fingerprint` directory or a `.cargo-lock`.
+    Links are not followed."""
+    if os.path.basename(path) not in CARGO_PROFILES or os.path.islink(path):
+        return False
+    return (os.path.isdir(os.path.join(path, ".fingerprint"))
+            and not os.path.islink(os.path.join(path, ".fingerprint"))) \
+        or os.path.isfile(os.path.join(path, ".cargo-lock"))
+
+
+def untagged_profiles(path, names):
+    """The Cargo profile directories among `names`, the subdirectories
+    of the untagged `path`, taken out of `names` so the walk doesn't
+    search them: each is a cache of its own (designs/0041, second
+    amendment)."""
+    found = [os.path.join(path, n) for n in names
+             if n in CARGO_PROFILES and is_cargo_profile(os.path.join(path, n))
+             and not is_cache_dir(os.path.join(path, n))]
+    names[:] = [n for n in names if os.path.join(path, n) not in found]
+    return found
+
+
+def walk_limited(top, depth):
+    """(dirpath, dirnames) for `top` and its subdirectories down to
+    `depth` levels below it, skipping .git and not following links.
+    The caller may prune `dirnames` in place, as with os.walk."""
+    stack = [(top, 0)]
+    while stack:
+        path, level = stack.pop()
+        try:
+            entries = [e for e in os.scandir(path)
+                       if e.is_dir(follow_symlinks=False) and e.name != ".git"]
+        except OSError:
+            continue
+        names = sorted(e.name for e in entries)
+        yield path, level, names
+        if level < depth:
+            stack.extend((os.path.join(path, n), level + 1)
+                         for n in reversed(names))
+
+
+def find_caches(worktree):
+    """(caches, leftovers): the tagged cache directories in `worktree`,
+    and directories an interrupted run left renamed for deletion."""
+    caches, leftovers = [], []
+    for path, level, names in walk_limited(worktree, CACHE_DEPTH):
+        if path != worktree and path.endswith(PRUNING):
+            leftovers.append(path)
+            names[:] = []
+        elif path != worktree and is_cache_dir(path):
+            caches.append(path)
+            names[:] = []
+        elif path != worktree:
+            caches.extend(untagged_profiles(path, names))
+    return caches, leftovers
+
+
+def newest_file_time(top):
+    """The newest atime or mtime of any regular file under `top`, as
+    seconds; 0 when it holds no files. Links are not followed.
+
+    Not the top's own CACHEDIR.TAG: reading it, to recognise the cache,
+    is what this tool does, and that sets its atime to now."""
+    newest = 0.0
+    for dirpath, _dirs, files in os.walk(top):
+        for name in files:
+            if dirpath == top and name == TAG:
+                continue
+            try:
+                st = os.lstat(os.path.join(dirpath, name))
+            except OSError:
+                continue
+            newest = max(newest, st.st_atime, st.st_mtime)
+    return newest
+
+
+def busy_paths(proc="/proc"):
+    """Every path some process has as its working directory or an open
+    file, resolved."""
+    paths = set()
+    try:
+        pids = [p for p in os.listdir(proc) if p.isdigit()]
+    except OSError:
+        return paths
+    for pid in pids:
+        base = os.path.join(proc, pid)
+        links = [os.path.join(base, "cwd")]
+        try:
+            fds = os.listdir(os.path.join(base, "fd"))
+        except OSError:
+            fds = []
+        links.extend(os.path.join(base, "fd", fd) for fd in fds)
+        for link in links:
+            try:
+                target = os.readlink(link)
+            except OSError:
+                continue
+            if target.startswith("/"):
+                paths.add(target)
+    return paths
+
+
+def target_dirs(proc="/proc"):
+    """Every CARGO_TARGET_DIR named in a process's environment, resolved
+    (only processes this user may read: the agents' own)."""
+    dirs = set()
+    try:
+        pids = [p for p in os.listdir(proc) if p.isdigit()]
+    except OSError:
+        return dirs
+    for pid in pids:
+        try:
+            with open(os.path.join(proc, pid, "environ"), "rb") as handle:
+                env = handle.read()
+        except OSError:
+            continue
+        for item in env.split(b"\0"):
+            if item.startswith(b"CARGO_TARGET_DIR="):
+                value = os.fsdecode(item[len(b"CARGO_TARGET_DIR="):])
+                if value:
+                    dirs.add(os.path.realpath(value))
+    return dirs
+
+
+def shared_caches(root):
+    """The tagged cache directories under `root`, down to CACHE_DEPTH
+    levels and outside any worktree or Cargo home, and leftovers of an interrupted run
+    there. A tagged directory is not searched further: it is one cache.
+    A directory of per-kind targets (`.tgt-x/wasm32-wasip1`,
+    `.tgt-x/vet-windows`) carries its tags one level down."""
+    caches, leftovers = [], []
+    for path, level, names in walk_limited(root, CACHE_DEPTH):
+        if path == root:
+            continue
+        if path.endswith(PRUNING):
+            leftovers.append(path)
+            names[:] = []
+        elif os.path.exists(os.path.join(path, ".git")) or is_cargo_home(path):
+            names[:] = []
+        elif is_cache_dir(path):
+            caches.append(path)
+            names[:] = []
+        else:
+            caches.extend(untagged_profiles(path, names))
+    return caches, leftovers
+
+
+def names_cache(target, cache):
+    """True if the CARGO_TARGET_DIR `target` is `cache`, inside it, or a
+    directory above it (resolved paths)."""
+    target, cache = target.rstrip("/"), cache.rstrip("/")
+    return (target == cache or target.startswith(cache + "/")
+            or cache.startswith(target + "/"))
+
+
+def used_percent(path):
+    """The used percentage of `path`'s filesystem, as df shows it:
+    used / (used + available to unprivileged users)."""
+    st = os.statvfs(path)
+    used = (st.f_blocks - st.f_bfree) * st.f_frsize
+    avail = st.f_bavail * st.f_frsize
+    total = used + avail
+    return 100.0 * used / total if total else 0.0
+
+
+def is_busy(worktree, paths):
+    real = os.path.realpath(worktree)
+    prefix = real.rstrip("/") + "/"
+    return any(p == real or p.startswith(prefix) for p in paths)
+
+
+class Locks:
+    """Every Cargo build lock in a cache directory, held exclusively, or
+    none: `acquired` is False if any is held elsewhere."""
+
+    def __init__(self, cache):
+        self.handles = []
+        self.acquired = True
+        for path, _level, _names in walk_limited(cache, LOCK_DEPTH):
+            for name in CARGO_LOCKS:
+                lock = os.path.join(path, name)
+                if not os.path.isfile(lock):
+                    continue
+                try:
+                    handle = open(lock, "rb")
+                except OSError:
+                    continue
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError as err:
+                    handle.close()
+                    if err.errno in (errno.EWOULDBLOCK, errno.EAGAIN):
+                        self.acquired = False
+                        self.release()
+                        return
+                    continue
+                self.handles.append(handle)
+
+    def release(self):
+        for handle in self.handles:
+            handle.close()
+        self.handles = []
+
+
+def is_cargo_target(path):
+    """True if `path` is a target directory Cargo made: a CACHEDIR.TAG
+    with the signature whose comment says Cargo created it, and a
+    `.rustc_info.json` or a Cargo profile directory inside."""
+    try:
+        with open(os.path.join(path, TAG), "rb") as handle:
+            head = handle.read(512)
+    except OSError:
+        return False
+    if not head.startswith(SIGNATURE) or CARGO_TAG_MARK not in head.lower():
+        return False
+    return os.path.isfile(os.path.join(path, RUSTC_INFO)) or any(
+        is_cargo_profile(os.path.join(path, n)) for n in CARGO_PROFILES)
+
+
+def find_strays(top, *, depth=STRAY_DEPTH, skip=(), dev_of=None):
+    """(caches, leftovers) under `top` for the stray pass: Cargo targets
+    (`is_cargo_target`) and profile directories outside one, down to
+    `depth` levels, on `top`'s filesystem, without following links or
+    entering a cache, a .git, a node_modules, a Cargo home or a
+    directory in `skip` (resolved paths: the roots and shared
+    directories). An unreadable directory is skipped."""
+    dev_of = dev_of or (lambda p: os.lstat(p).st_dev)
+    try:
+        device = dev_of(top)
+    except OSError:
+        return [], []
+    skip = {os.path.realpath(s) for s in skip}
+    caches, leftovers = [], []
+    stack = [(top, 0)]
+    while stack:
+        path, level = stack.pop()
+        try:
+            entries = sorted((e for e in os.scandir(path)
+                              if e.is_dir(follow_symlinks=False)),
+                             key=lambda e: e.name)
+        except OSError:
+            continue
+        for entry in reversed(entries):
+            child = entry.path
+            if entry.name in STRAY_SKIP or os.path.realpath(child) in skip:
+                continue
+            try:
+                if dev_of(child) != device:
+                    continue
+            except OSError:
+                continue
+            if entry.name.endswith(PRUNING):
+                leftovers.append(child)
+            elif is_cargo_target(child):
+                caches.append(child)
+            elif entry.name in CARGO_PROFILES and is_cargo_profile(child) \
+                    and not is_cache_dir(child):
+                caches.append(child)
+            elif is_cache_dir(child) or is_cargo_home(child):
+                continue
+            elif level + 1 < depth:
+                stack.append((child, level + 1))
+    return sorted(caches), sorted(leftovers)
+
+
+def stray_holder(cache):
+    """The checkout that holds a stray cache: the directory above a
+    target, or above the target holding an untagged profile."""
+    parent = os.path.dirname(cache.rstrip("/"))
+    if os.path.basename(cache.rstrip("/")) in CARGO_PROFILES and \
+            not is_cache_dir(cache):
+        parent = os.path.dirname(parent)
+    return parent
+
+
+def strays(stray, tops, *, dry_run, now, high_water, low_water,
+           floor_hours, depth, busy, targets, usage, out, dev_of=None,
+           reported=None):
+    """The stray pass: for each --stray directory on a filesystem (among
+    `tops`') still at `high_water`, clear its idle Cargo output, least
+    recently used first, until under `low_water`; (cleared, KiB, the
+    ones the floor kept as (newest, cache, top)). Each cleared one is
+    logged STRAY-CLEARED and added to `reported` as (path, KiB, age
+    hours, holder)."""
+    dev_of = dev_of or (lambda p: os.lstat(p).st_dev)
+    cleared = freed = 0
+    floored = []
+    pressed = {}
+    for top in tops:
+        try:
+            pressed.setdefault(dev_of(top), top)
+        except OSError:
+            continue
+    for top in stray:
+        try:
+            device = dev_of(top)
+        except OSError:
+            continue
+        if device not in pressed:
+            continue
+        before = usage(pressed[device])
+        if before < high_water:
+            continue
+        caches, leftovers = find_strays(top, depth=depth, skip=tops,
+                                        dev_of=dev_of)
+        drop_leftovers(leftovers, dry_run=dry_run, out=out)
+        found = []
+        for cache in caches:
+            holder = stray_holder(cache)
+            real = os.path.realpath(cache)
+            if is_busy(holder, busy) or any(names_cache(t, real)
+                                            for t in targets):
+                out("stray: kept %s: busy (a process is using %s)"
+                    % (cache, holder))
+                continue
+            found.append((newest_file_time(cache), cache, top))
+        out("stray: %s is %.0f%% used; %d stray cache(s) under %s" % (
+            pressed[device], before, len(found), top))
+        st = os.statvfs(top)
+        total_kib = ((st.f_blocks - st.f_bfree) + st.f_bavail) * st.f_frsize / 1024
+        now_used = before
+        for newest, cache, where in sorted(found):
+            if now_used < low_water:
+                break
+            idle = hours(now - newest)
+            if idle < floor_hours:
+                out("stray: kept %s: used %.1fh ago, inside the floor (%gh)"
+                    % (cache, idle, floor_hours))
+                floored.append((newest, cache, where))
+                continue
+            kib = clear(cache, "stray, used %.0fh ago" % idle,
+                        dry_run=dry_run, out=out)
+            if kib is None:
+                continue
+            cleared += 1
+            freed += kib
+            stray_report(cache, kib, idle, dry_run=dry_run, out=out,
+                         reported=reported)
+            if dry_run:
+                now_used -= 100.0 * kib / total_kib if total_kib else 0
+            else:
+                now_used = usage(pressed[device])
+    return cleared, freed, floored
+
+
+def stray_report(cache, kib, idle, *, dry_run, out, reported):
+    out("%sSTRAY-CLEARED %s %.1fGB %.0fh in %s" % (
+        "would be " if dry_run else "", cache, kib / 1048576, idle,
+        stray_holder(cache)))
+    if reported is not None:
+        reported.append((cache, kib, idle, stray_holder(cache)))
+
+
+def current_branch(worktree, run=subprocess.run):
+    """The worktree's branch, or None when detached or unreadable."""
+    try:
+        done = run(["git", "-C", worktree, "branch", "--show-current"],
+                   capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    branch = done.stdout.strip() if done.returncode == 0 else ""
+    return branch or None
+
+
+def pr_finished(repo, token, branch, call=github.api_call):
+    """True if `branch` heads a merged or closed pull request and none
+    open; None when it can't be told (no repository, an API failure)."""
+    if not repo or not branch:
+        return None
+    owner = repo.split("/")[0]
+    head = urllib.parse.quote("%s:%s" % (owner, branch), safe="")
+    status, items = github.paged(
+        token, "/repos/%s/pulls?state=all&head=%s" % (repo, head), call=call)
+    if status != 200:
+        return None
+    if not items:
+        return False
+    return all(p.get("state") == "closed" for p in items)
+
+
+def hours(seconds):
+    return seconds / 3600.0
+
+
+def judge(cache, worktree, *, now, busy, merged_hours, idle_hours, finished,
+          newest=None):
+    """(clear, reason) for one cache directory. `finished()` is asked
+    only when the answer depends on it."""
+    if busy:
+        return False, "busy (a process is using the worktree)"
+    if newest is None:
+        newest = newest_file_time(cache)
+    idle = hours(now - newest)
+    if idle < merged_hours:
+        return False, "used %.0fh ago" % idle
+    if idle >= idle_hours:
+        return True, "idle %.0fh" % idle
+    done = finished()
+    if done:
+        return True, "pull request finished, idle %.0fh" % idle
+    why = "pull request open" if done is False else "pull request state unknown"
+    return False, "%s, idle %.0fh (< %gh)" % (why, idle, idle_hours)
+
+
+def delete(path):
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def size_kib(path):
+    total = 0
+    for dirpath, _dirs, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.lstat(os.path.join(dirpath, name)).st_blocks // 2
+            except OSError:
+                pass
+    return total
+
+
+def worktrees(root):
+    for entry in sorted(os.scandir(root), key=lambda e: e.name):
+        if entry.is_dir(follow_symlinks=False) and \
+                os.path.exists(os.path.join(entry.path, ".git")):
+            yield entry.path
+
+
+def clear(cache, reason, *, dry_run, out):
+    """Clear one cache under its Cargo locks; its size in KiB, or None
+    when a build holds a lock."""
+    locks = Locks(cache)
+    if not locks.acquired:
+        out("kept %s: locked (a build is running)" % cache)
+        return None
+    try:
+        kib = size_kib(cache)
+        if dry_run:
+            out("would clear %s (%.1f GB): %s" % (cache, kib / 1048576, reason))
+        else:
+            doomed = cache + PRUNING
+            os.rename(cache, doomed)
+            locks.release()
+            delete(doomed)
+            out("cleared %s (%.1f GB): %s" % (cache, kib / 1048576, reason))
+        return kib
+    finally:
+        locks.release()
+
+
+def drop_leftovers(leftovers, *, dry_run, out):
+    for left in leftovers:
+        out("%s %s: leftover of an interrupted run" % (
+            "would delete" if dry_run else "deleted", left))
+        if not dry_run:
+            delete(left)
+
+
+def prune(roots, *, dry_run, merged_hours, idle_hours, repo, token,
+          now=None, busy=None, branch_of=current_branch, finished_of=pr_finished,
+          out=print, shared=(), high_water=None, low_water=None,
+          floor_hours=1.0, targets=None, usage=used_percent,
+          live_trim_hours=None, stray=(), stray_depth=STRAY_DEPTH,
+          dev_of=None, reported=None):
+    """Scan `roots` (and `shared`), clear what the rules allow, then,
+    with `high_water`, clear more under pressure, and then, with
+    `stray`, Cargo output outside them; (cleared, kept, KiB).
+    Cleared stray caches are added to `reported`."""
+    now = time.time() if now is None else now
+    busy = busy_paths() if busy is None else busy
+    cleared = kept = freed = 0
+    # Kept caches nothing is using, for the pressure pass:
+    # (newest file time, cache, the root it was found under).
+    spare = []
+    # Caches of worktrees in use, for --live-trim-hours: (cache, root).
+    live = []
+    for root in roots:
+        for wt in worktrees(root):
+            caches, leftovers = find_caches(wt)
+            drop_leftovers(leftovers, dry_run=dry_run, out=out)
+            in_use = is_busy(wt, busy)
+            branch = []
+
+            def finished():
+                if not branch:
+                    branch.append(branch_of(wt))
+                return finished_of(repo, token, branch[0])
+
+            for cache in caches:
+                newest = None if in_use else newest_file_time(cache)
+                ok, reason = judge(
+                    cache, wt, now=now, busy=in_use, merged_hours=merged_hours,
+                    idle_hours=idle_hours, finished=finished, newest=newest)
+                kib = clear(cache, reason, dry_run=dry_run, out=out) if ok else None
+                if kib is None:
+                    if not ok:
+                        out("kept %s: %s" % (cache, reason))
+                    kept += 1
+                    if in_use:
+                        live.append((cache, root))
+                    else:
+                        spare.append((newest, cache, root))
+                    continue
+                cleared += 1
+                freed += kib
+    if shared or stray:
+        targets = target_dirs() if targets is None else targets
+    seen = set()
+    for root in shared:
+        caches, leftovers = shared_caches(root)
+        drop_leftovers(leftovers, dry_run=dry_run, out=out)
+        for cache in caches:
+            real = os.path.realpath(cache)
+            # One --shared inside another reaches the same caches twice.
+            if real in seen:
+                continue
+            seen.add(real)
+            in_use = is_busy(cache, busy) or any(
+                names_cache(t, real) for t in targets)
+            if in_use:
+                out("kept %s: busy (a process is using it)" % cache)
+                kept += 1
+                live.append((cache, root))
+                continue
+            newest = newest_file_time(cache)
+            idle = hours(now - newest)
+            ok = idle >= idle_hours
+            reason = "shared, idle %.0fh" % idle
+            kib = clear(cache, reason, dry_run=dry_run, out=out) if ok else None
+            if kib is None:
+                if not ok:
+                    out("kept %s: shared, used %.0fh ago (< %gh)" % (
+                        cache, idle, idle_hours))
+                kept += 1
+                spare.append((newest, cache, root))
+                continue
+            cleared += 1
+            freed += kib
+    if high_water is not None:
+        tops = sorted(set(roots) | set(shared))
+        n, kib, floored = relieve(spare, tops, dry_run=dry_run, now=now,
+                                  high_water=high_water, low_water=low_water,
+                                  floor_hours=floor_hours, usage=usage,
+                                  out=out)
+        cleared += n
+        kept -= n
+        freed += kib
+        if live_trim_hours is not None:
+            # Caches the floor kept give up their stale outputs too.
+            _, kib = trim_live(
+                live + [(cache, root) for _, cache, root in floored], tops,
+                dry_run=dry_run, now=now, hours_old=live_trim_hours,
+                busy=busy, low_water=low_water, high_water=high_water,
+                usage=usage, out=out)
+            freed += kib
+        if stray:
+            n, kib, more = strays(
+                stray, tops, dry_run=dry_run, now=now, high_water=high_water,
+                low_water=low_water, floor_hours=floor_hours,
+                depth=stray_depth, busy=busy, targets=targets, usage=usage,
+                out=out, dev_of=dev_of, reported=reported)
+            cleared += n
+            freed += kib
+            floored = floored + more
+        n, kib, n_stray = break_floor(
+            floored, tops + [s for s in stray if s not in tops],
+            dry_run=dry_run, now=now, high_water=high_water,
+            low_water=low_water, usage=usage, out=out, stray=stray,
+            reported=reported)
+        cleared += n
+        kept -= n - n_stray
+        freed += kib
+    return cleared, kept, freed
+
+
+def relieve(spare, roots, *, dry_run, now, high_water, low_water,
+            floor_hours, usage, out):
+    """The pressure pass: for each root whose filesystem is at least
+    `high_water` percent used, clear its spare caches, least recently
+    used first, until it is under `low_water`; (cleared, KiB, the spare
+    caches the floor kept as (newest, cache, root)). Each one the floor
+    keeps is logged."""
+    cleared = freed = 0
+    floored = []
+    for root in roots:
+        before = usage(root)
+        if before < high_water:
+            continue
+        out("pressure: %s is %.0f%% used (high-water %g%%)" % (
+            root, before, high_water))
+        # A dry run deletes nothing, so it estimates from sizes.
+        st = os.statvfs(root)
+        total_kib = ((st.f_blocks - st.f_bfree) + st.f_bavail) * st.f_frsize / 1024
+        pretend = 0
+        now_used = before
+        for newest, cache, where in sorted(c for c in spare if c[2] == root):
+            if now_used < low_water:
+                break
+            idle = hours(now - newest)
+            if idle < floor_hours:
+                out("pressure: kept %s: used %.1fh ago, inside the floor "
+                    "(%gh)" % (cache, idle, floor_hours))
+                floored.append((newest, cache, where))
+                continue
+            kib = clear(cache, "pressure: used %.0fh ago" % idle,
+                        dry_run=dry_run, out=out)
+            if kib is None:
+                continue
+            cleared += 1
+            freed += kib
+            if dry_run:
+                pretend += kib
+                now_used = before - (100.0 * pretend / total_kib if total_kib else 0)
+            else:
+                now_used = usage(root)
+        out("pressure: %s %s %.0f%% used (low-water %g%%)" % (
+            root, "would be" if dry_run else "now", now_used, low_water))
+    return cleared, freed, floored
+
+
+def break_floor(floored, roots, *, dry_run, now, high_water, low_water,
+                usage, out, stray=(), reported=None):
+    """The last resort: for each root still at `high_water` after every
+    other pass, clear the spare caches the floor kept (`floored`,
+    [(newest, cache, root)]), least recently used first, until it is
+    under `low_water`. Nothing is using them, and `clear` keeps one
+    whose Cargo locks are held. Those found by the stray pass (their
+    root is in `stray`) are reported as it reports its own. Returns
+    (cleared, KiB, how many of them were stray)."""
+    cleared = freed = strayed = 0
+    for root in roots:
+        now_used = usage(root)
+        mine = sorted(c for c in floored if c[2] == root)
+        if now_used < high_water or not mine:
+            continue
+        out("pressure: %s is still %.0f%% used; clearing caches inside the "
+            "floor" % (root, now_used))
+        st = os.statvfs(root)
+        total_kib = ((st.f_blocks - st.f_bfree) + st.f_bavail) * st.f_frsize / 1024
+        for newest, cache, where in mine:
+            if now_used < low_water:
+                break
+            if not os.path.exists(cache):
+                continue
+            kib = clear(cache, "pressure: still %.0f%% used, used %.1fh ago"
+                        % (now_used, hours(now - newest)),
+                        dry_run=dry_run, out=out)
+            if kib is None:
+                continue
+            cleared += 1
+            freed += kib
+            if where in stray:
+                strayed += 1
+                stray_report(cache, kib, hours(now - newest),
+                             dry_run=dry_run, out=out, reported=reported)
+            if dry_run:
+                now_used -= 100.0 * kib / total_kib if total_kib else 0
+            else:
+                now_used = usage(root)
+        out("pressure: %s %s %.0f%% used after clearing inside the floor" % (
+            root, "would be" if dry_run else "now", now_used))
+    return cleared, freed, strayed
+
+
+def stamp_path(roots, environ):
+    """Where the time of the last full scan of these roots is kept."""
+    home = environ.get("HOME") or os.path.expanduser("~")
+    base = environ.get("FORGE_STATE_DIR") or os.path.join(
+        environ.get("XDG_STATE_HOME") or os.path.join(home, ".local", "state"),
+        "agent-forge")
+    key = hashlib.sha256("\0".join(sorted(roots)).encode()).hexdigest()[:16]
+    return os.path.join(base, PROG, "last-scan-" + key)
+
+
+def last_scan(path):
+    try:
+        return os.stat(path).st_mtime
+    except OSError:
+        return None
+
+
+def mark_scan(path, now):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as handle:
+        handle.write("%d\n" % now)
+    os.utime(path, (now, now))
+
+
+def stale_outputs(cache, cutoff, open_paths):
+    """[(path, KiB, is a directory)] for what --live-trim-hours may take
+    from `cache`: the files under its `deps` directories and the sessions
+    under its `incremental` ones (<crate>/<session>, taken whole, since
+    rustc treats a session as one thing) with nothing read or written
+    since `cutoff`, and nothing open. Links are never followed."""
+    found = []
+    for dirpath, dirs, names in os.walk(cache, followlinks=False):
+        leaf = os.path.basename(dirpath)
+        if leaf == "deps":
+            dirs[:] = []
+            for name in names:
+                full = os.path.join(dirpath, name)
+                try:
+                    st = os.lstat(full)
+                except OSError:
+                    continue
+                if max(st.st_atime, st.st_mtime) < cutoff and \
+                        os.path.realpath(full) not in open_paths:
+                    found.append((full, st.st_blocks // 2, False))
+        elif leaf == "incremental":
+            dirs[:] = []
+            for crate in subdirectories(dirpath):
+                for session in subdirectories(crate):
+                    if newest_file_time(session) >= cutoff or is_busy(
+                            session, open_paths):
+                        continue
+                    found.append((session, size_kib(session), True))
+    return found
+
+
+def subdirectories(path):
+    try:
+        with os.scandir(path) as entries:
+            return sorted(e.path for e in entries
+                          if e.is_dir(follow_symlinks=False))
+    except OSError:
+        return []
+
+
+def trim_live(live, roots, *, dry_run, now, hours_old, busy, low_water,
+              high_water, usage, out):
+    """The last resort under pressure (--live-trim-hours): for each root
+    still at `high_water`, take the stale outputs of the caches in
+    `live` [(cache, root)], most to give first, until it is under
+    `low_water`; a cache whose Cargo locks are held is left alone. The
+    locks are held while it is trimmed, so a build that starts waits.
+    Returns (caches trimmed, KiB)."""
+    trimmed = freed = 0
+    cutoff = now - hours_old * 3600
+    for root in roots:
+        now_used = usage(root)
+        if now_used < high_water:
+            continue
+        st = os.statvfs(root)
+        total_kib = ((st.f_blocks - st.f_bfree) + st.f_bavail) * st.f_frsize / 1024
+        ranked = []
+        for cache, where in live:
+            if where != root:
+                continue
+            found = stale_outputs(cache, cutoff, busy)
+            kib = sum(item[1] for item in found)
+            if found:
+                ranked.append((-kib, cache))
+        for give, cache in sorted(ranked):
+            if now_used < low_water:
+                break
+            locks = Locks(cache)
+            try:
+                if not locks.acquired:
+                    out("kept %s: a build holds its lock" % cache)
+                    continue
+                # Read again under the lock: a build may have just ended.
+                found = stale_outputs(cache, cutoff, busy)
+                kib = sum(item[1] for item in found)
+                if not dry_run:
+                    for path, _, is_dir in found:
+                        try:
+                            if is_dir:
+                                shutil.rmtree(path)
+                            else:
+                                os.unlink(path)
+                        except OSError:
+                            pass
+            finally:
+                locks.release()
+            out("%s %.1f GB from live %s: unused for %gh" % (
+                "would trim" if dry_run else "trimmed", kib / 1048576,
+                cache, hours_old))
+            trimmed += 1
+            freed += kib
+            if dry_run:
+                now_used -= 100.0 * kib / total_kib if total_kib else 0
+            else:
+                now_used = usage(root)
+        out("pressure: %s %s %.0f%% used after trimming live caches" % (
+            root, "would be" if dry_run else "now", now_used))
+    return trimmed, freed
+
+
+def trim_aged(path, max_age_s, *, now, dry_run, out):
+    """Delete every file under `path` not read or written for `max_age_s`
+    seconds (newest of atime and mtime, by lstat: a link is judged by
+    itself and never followed). Directories stay. Returns (files, KiB)."""
+    cutoff = now - max_age_s
+    files = kib = 0
+    for dirpath, _dirs, names in os.walk(path, followlinks=False):
+        for name in names:
+            full = os.path.join(dirpath, name)
+            try:
+                st = os.lstat(full)
+            except OSError:
+                continue
+            if max(st.st_atime, st.st_mtime) >= cutoff:
+                continue
+            if not dry_run:
+                try:
+                    os.unlink(full)
+                except OSError:
+                    continue
+            files += 1
+            kib += st.st_blocks // 2
+    out("%s: %s %d file(s), %.1f MB older than %.1f days in %s" % (
+        PROG, "would trim" if dry_run else "trimmed", files, kib / 1024,
+        max_age_s / 86400, path))
+    return files, kib
+
+
+# --- designs/0075: removing finished worktrees --------------------------
+
+# Files the pass's own `git status` reads, so their atime is not evidence
+# of use (their mtime still is).
+GIT_READS = (".gitignore", ".gitattributes")
+# What a worktree's git directory holds while an operation is unfinished.
+UNFINISHED = ("rebase-merge", "rebase-apply", "MERGE_HEAD",
+              "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG")
+GIT_TIMEOUT_S = 120
+FETCH_TIMEOUT_S = 600
+
+
+def linked_worktrees(root):
+    """The linked worktrees directly under `root`: directories, not
+    links, whose `.git` is a file. A main checkout's `.git` is a
+    directory, and is never one."""
+    try:
+        entries = sorted(os.scandir(root), key=lambda e: e.name)
+    except OSError:
+        return
+    for entry in entries:
+        if not entry.is_dir(follow_symlinks=False):
+            continue
+        dotgit = os.path.join(entry.path, ".git")
+        if os.path.isfile(dotgit) and not os.path.islink(dotgit):
+            yield entry.path
+
+
+def tree_newest(top, stop_after=None):
+    """The newest atime or mtime of the files under the worktree `top`,
+    git data excluded; 0 when it holds none. The atime of the files the
+    pass's own `git status` reads (GIT_READS) is not counted. Links are
+    not followed. With `stop_after`, it returns as soon as it finds a
+    file newer than that."""
+    newest = 0.0
+    for dirpath, dirs, files in os.walk(top):
+        dirs[:] = [d for d in dirs if d != ".git"]
+        for name in files:
+            if dirpath == top and name == ".git":
+                continue
+            try:
+                st = os.lstat(os.path.join(dirpath, name))
+            except OSError:
+                continue
+            seen = st.st_mtime if name in GIT_READS else max(
+                st.st_atime, st.st_mtime)
+            newest = max(newest, seen)
+            if stop_after is not None and newest > stop_after:
+                return newest
+    return newest
+
+
+def supervisor_roots(roots, environ):
+    """Where the supervisor's records may be: each --root, and the
+    AGENTS_ROOT its settings file names ($CLAUDE_AGENTS_CONFIG, else
+    ~/.config/claude-agents/config.env), each with its `.retired`."""
+    dirs = list(roots)
+    home = environ.get("HOME") or os.path.expanduser("~")
+    path = environ.get("CLAUDE_AGENTS_CONFIG") or os.path.join(
+        home, ".config", "claude-agents", "config.env")
+    agents_root = os.path.join(home, "agents")
+    try:
+        with open(path) as handle:
+            for line in handle:
+                key, sep, value = line.strip().partition("=")
+                if sep and key.strip() == "AGENTS_ROOT":
+                    value = value.strip()
+                    if len(value) >= 2 and value[0] == value[-1] and \
+                            value[0] in "'\"":
+                        value = value[1:-1]
+                    agents_root = value.replace("~", home, 1) \
+                        if value.startswith("~") else value
+    except OSError:
+        pass
+    dirs.append(agents_root)
+    out = []
+    for d in dirs:
+        for each in (d, os.path.join(d, ".retired")):
+            if each not in out:
+                out.append(each)
+    return out
+
+
+def supervisor_agents(dirs):
+    """{resolved working directory: agent name} from the supervisor's
+    records in `dirs`: each `<id>.json` beside a `<id>.worktree` (a
+    directory, or a link to one), whether the agent is running, idle,
+    stopped or retired. The name is the record's `name`, else the
+    ID's first eight characters."""
+    found = {}
+    for d in dirs:
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for name in names:
+            if not name.endswith(".json") or name.startswith("."):
+                continue
+            sid = name[:-len(".json")]
+            wt = os.path.join(d, sid + ".worktree")
+            if not os.path.isdir(wt):
+                continue
+            try:
+                with open(os.path.join(d, name)) as handle:
+                    meta = json.load(handle)
+            except (OSError, ValueError):
+                meta = {}
+            label = meta.get("name") if isinstance(meta, dict) else None
+            found[os.path.realpath(wt)] = label or sid[:8]
+    return found
+
+
+def agent_of(tree, agents):
+    """The name of the agent whose recorded working directory is `tree`
+    or inside it, else None."""
+    real = os.path.realpath(tree)
+    prefix = real.rstrip("/") + "/"
+    for path, name in sorted(agents.items()):
+        if path == real or path.startswith(prefix):
+            return name
+    return None
+
+
+def owner_of(tree, agents):
+    """Whose a worktree is, for the dirty report: the agent the
+    supervisor records for it, else its name up to the first `-`, `_`
+    or `.`."""
+    name = agent_of(tree, agents)
+    if name:
+        return name
+    base = os.path.basename(tree.rstrip("/"))
+    for i, ch in enumerate(base):
+        if ch in "-_." and i:
+            return base[:i]
+    return base
+
+
+def git(run, path, *args, timeout=GIT_TIMEOUT_S):
+    return run(["git", "-C", path, *args], timeout=timeout)
+
+
+def in_build_output(tree, rel, memo):
+    """True if the path `rel`, relative to `tree`, is inside (or is) a
+    directory the cache pass would clear: one with a valid CACHEDIR.TAG,
+    or a Cargo profile directory."""
+    parts = rel.rstrip("/").split("/")
+    for depth in range(len(parts), 0, -1):
+        path = os.path.join(tree, *parts[:depth])
+        if path not in memo:
+            memo[path] = (os.path.isdir(path) and not os.path.islink(path)
+                          and (is_cache_dir(path) or is_cargo_profile(path)))
+        if memo[path]:
+            return True
+    return False
+
+
+def dirtiness(tree, run):
+    """Why `tree` isn't clean, as a short text, or None if it is: a
+    change, an untracked file, an unfinished merge, rebase, cherry-pick,
+    revert or bisect, or an ignored file outside build output. Anything
+    git can't answer counts as dirty."""
+    got = git(run, tree, "rev-parse", "--absolute-git-dir", "--show-toplevel")
+    lines = got.stdout.splitlines() if got.returncode == 0 else []
+    if len(lines) != 2:
+        return "git can't read it"
+    gitdir, top = lines
+    if os.path.realpath(top) != os.path.realpath(tree):
+        return "its git top level is %s" % top
+    for name in UNFINISHED:
+        if os.path.exists(os.path.join(gitdir, name)):
+            return "an unfinished operation (%s)" % name
+    got = git(run, tree, "status", "--porcelain", "-z",
+              "--untracked-files=all", "--ignored")
+    if got.returncode != 0:
+        return "git status failed"
+    changed = untracked = ignored = 0
+    memo = {}
+    first = None
+    entries = got.stdout.split("\0")
+    i = 0
+    while i < len(entries):
+        entry = entries[i]
+        i += 1
+        if not entry:
+            continue
+        code, rel = entry[:2], entry[3:]
+        if code[0] in "RC":
+            i += 1  # the rename's or copy's source
+        if code == "!!":
+            if in_build_output(tree, rel, memo):
+                continue
+            ignored += 1
+        elif code == "??":
+            untracked += 1
+        else:
+            changed += 1
+        first = first or rel
+    if not (changed or untracked or ignored):
+        return None
+    parts = ["%d %s" % (n, what) for n, what in (
+        (changed, "changed"), (untracked, "untracked"),
+        (ignored, "ignored outside build output")) if n]
+    return "%s (e.g. %s)" % (", ".join(parts), first)
+
+
+def worktree_list(run, main):
+    """{resolved path: the porcelain block's lines} for every worktree
+    of the repository at `main`; None when git can't say."""
+    got = git(run, main, "worktree", "list", "--porcelain")
+    if got.returncode != 0:
+        return None
+    found, current = {}, None
+    for line in got.stdout.splitlines():
+        if line.startswith("worktree "):
+            current = os.path.realpath(line[len("worktree "):])
+            found[current] = []
+        elif current is not None and line:
+            found[current].append(line)
+    return found
+
+
+def main_checkout(tree, run):
+    """The repository `tree` belongs to, where `worktree remove` is run:
+    the main checkout, or the git directory itself when it is bare;
+    None when git can't say."""
+    got = git(run, tree, "rev-parse", "--path-format=absolute",
+              "--git-common-dir")
+    common = got.stdout.strip() if got.returncode == 0 else ""
+    if not common:
+        return None
+    common = os.path.realpath(common)
+    if os.path.basename(common) == ".git":
+        return os.path.dirname(common)
+    return common
+
+
+def merged_pull_requests(repo, token, branch, call=github.api_call):
+    """The merge commits of the merged pull requests `branch` heads;
+    [] when there are none or it can't be told."""
+    if not repo or not branch:
+        return []
+    owner = repo.split("/")[0]
+    head = urllib.parse.quote("%s:%s" % (owner, branch), safe="")
+    status, items = github.paged(
+        token, "/repos/%s/pulls?state=closed&head=%s" % (repo, head),
+        call=call)
+    if status != 200:
+        return []
+    return [p["merge_commit_sha"] for p in items
+            if p.get("merged_at") and p.get("merge_commit_sha")]
+
+
+def patch_id(run, path, a, b):
+    """`git patch-id --stable` of the change from `a` to `b`, or None."""
+    got = run(["sh", "-c", 'git -C "$1" diff "$2" "$3" | git patch-id --stable',
+               "sh", path, a, b], timeout=GIT_TIMEOUT_S)
+    words = got.stdout.split() if got.returncode == 0 else []
+    return words[0] if words else None
+
+
+def commits_safe(tree, run, merges):
+    """How the tree's HEAD is safe to lose, or None: `reachable` from a
+    remote-tracking branch, or `squash-merged` as the merge commit (of
+    `merges()`, the tree's branch's merged pull requests) whose change
+    is exactly the tree's since it forked from that commit's parent."""
+    got = git(run, tree, "branch", "-r", "--contains", "HEAD")
+    if got.returncode == 0 and got.stdout.strip():
+        return "reachable"
+    head = git(run, tree, "rev-parse", "HEAD")
+    head = head.stdout.strip() if head.returncode == 0 else ""
+    if not head:
+        return None
+    for merge in merges():
+        if git(run, tree, "cat-file", "-e", merge + "^{commit}").returncode:
+            continue
+        parent = git(run, tree, "rev-parse", merge + "^1")
+        parent = parent.stdout.strip() if parent.returncode == 0 else ""
+        base = git(run, tree, "merge-base", head, parent) if parent else None
+        base = base.stdout.strip() if base and base.returncode == 0 else ""
+        if not base or base == head:
+            continue
+        mine = patch_id(run, tree, base, head)
+        theirs = patch_id(run, tree, parent, merge)
+        if mine and mine == theirs:
+            return "squash-merged"
+    return None
+
+
+def state_root(environ):
+    home = environ.get("HOME") or os.path.expanduser("~")
+    return environ.get("FORGE_STATE_DIR") or os.path.join(
+        environ.get("XDG_STATE_HOME") or os.path.join(home, ".local", "state"),
+        "agent-forge")
+
+
+def overlaps(a, b):
+    a, b = os.path.realpath(a).rstrip("/"), os.path.realpath(b).rstrip("/")
+    return a == b or a.startswith(b + "/") or b.startswith(a + "/")
+
+
+def forbidden_root(roots, environ):
+    """The first (root, what) where a --root is, holds or is inside the
+    cron checkout or agent-forge's state directory (where the build
+    check's slots are); None when there is none."""
+    places = [("agent-forge's state directory (the check slots)",
+               state_root(environ))]
+    if environ.get("FORGE_CRON_CHECKOUT"):
+        places.append(("the cron checkout", environ["FORGE_CRON_CHECKOUT"]))
+    for root in roots:
+        for what, place in places:
+            if overlaps(root, place):
+                return root, what
+    return None
+
+
+class Worktrees:
+    """The worktree pass's tallies, for the one-line summary."""
+
+    def __init__(self):
+        self.removed = self.kib = 0
+        self.dirty = []      # (owner, tree, why, idle days)
+        self.unpushed = self.live = self.refused = 0
+
+
+def remove_worktrees(roots, *, days, dry_run, now, busy, run, agents,
+                     merged_of, high_water=None, low_water=None,
+                     usage=used_percent, out=print):
+    """The worktree pass (designs/0075): remove each linked worktree
+    under `roots` that is old, unused, unlocked, clean and whose commits
+    are safe, oldest first; with `high_water`, only on a filesystem at
+    least that full, and until it is under `low_water`. Returns a
+    Worktrees. A tree is removed with `git worktree remove`, never
+    --force."""
+    tally = Worktrees()
+    cutoff = now - days * 86400
+    lists, fetched = {}, {}
+    ready = []   # (newest, tree, main, root)
+    for root in roots:
+        for tree in linked_worktrees(root):
+            def keep(why, tree=tree):
+                if dry_run:
+                    out("worktree: kept %s: %s" % (tree, why))
+            newest = tree_newest(tree, stop_after=cutoff)
+            if newest > cutoff:
+                keep("used %.1f days ago" % ((now - newest) / 86400))
+                continue
+            idle_days = (now - newest) / 86400
+            if is_busy(tree, busy):
+                tally.live += 1
+                keep("live (a process is using it)")
+                continue
+            main = main_checkout(tree, run)
+            if main is None:
+                tally.refused += 1
+                out("worktree: kept %s: git can't find its repository" % tree)
+                continue
+            if main not in lists:
+                lists[main] = worktree_list(run, main)
+            block = (lists[main] or {}).get(os.path.realpath(tree))
+            if block is None:
+                tally.refused += 1
+                out("worktree: kept %s: not among %s's worktrees" % (
+                    tree, main))
+                continue
+            if any(l == "locked" or l.startswith("locked ") for l in block):
+                tally.live += 1
+                keep("locked")
+                continue
+            why = dirtiness(tree, run)
+            if why:
+                tally.dirty.append((owner_of(tree, agents), tree, why,
+                                    idle_days))
+                keep("dirty: %s" % why)
+                continue
+            agent = agent_of(tree, agents)
+            if agent:
+                tally.live += 1
+                keep("live (agent %s works in it)" % agent)
+                continue
+            if main not in fetched:
+                done = git(run, main, "fetch", "--all", "--quiet",
+                           timeout=FETCH_TIMEOUT_S)
+                fetched[main] = done.returncode == 0
+                if not fetched[main]:
+                    out("worktree: fetch failed in %s: %s" % (
+                        main, " ".join((done.stderr or "").split())))
+            if not fetched[main]:
+                tally.unpushed += 1
+                keep("unpushed (the fetch failed, so it can't be told)")
+                continue
+            branch = git(run, tree, "branch", "--show-current")
+            branch = branch.stdout.strip() if branch.returncode == 0 else ""
+            safe = commits_safe(tree, run,
+                                lambda branch=branch: merged_of(branch))
+            if not safe:
+                tally.unpushed += 1
+                keep("unpushed (HEAD is on no remote branch, and no merged "
+                     "pull request is its squash)")
+                continue
+            ready.append((newest, tree, main, root, safe))
+    pressed = {}
+    totals = {}
+    removed_from = set()
+    for newest, tree, main, root, safe in sorted(ready):
+        idle = (now - newest) / 86400
+        if high_water is not None:
+            if root not in pressed:
+                used = usage(root)
+                pressed[root] = used if used >= high_water else None
+                st = os.statvfs(root)
+                totals[root] = ((st.f_blocks - st.f_bfree) + st.f_bavail) \
+                    * st.f_frsize / 1024
+            if pressed[root] is None or pressed[root] < low_water:
+                keep_why = ("kept for reuse: %s is under its high-water mark"
+                            if pressed[root] is None else
+                            "kept for reuse: %s is under its low-water mark")
+                if dry_run:
+                    out("worktree: kept %s: %s" % (tree, keep_why % root))
+                continue
+        kib = size_kib(tree)
+        if dry_run:
+            out("worktree: would remove %s (%.1f GB): idle %.0f days, clean, "
+                "%s" % (tree, kib / 1048576, idle, safe))
+        else:
+            got = git(run, main, "worktree", "remove", tree)
+            if got.returncode != 0:
+                tally.refused += 1
+                out("worktree: git refused to remove %s: %s" % (
+                    tree, " ".join((got.stderr or "").split())))
+                continue
+            removed_from.add(main)
+            out("worktree: removed %s (%.1f GB): idle %.0f days, clean, %s"
+                % (tree, kib / 1048576, idle, safe))
+        tally.removed += 1
+        tally.kib += kib
+        if high_water is not None:
+            if dry_run:
+                total = totals[root]
+                pressed[root] -= 100.0 * kib / total if total else 0
+            else:
+                pressed[root] = usage(root)
+    for main in sorted(removed_from):
+        git(run, main, "worktree", "prune")
+    return tally
+
+
+def write_dirty_report(path, dirty, *, days, now):
+    """--report-dirty: the dirty worktrees older than `days`, grouped by
+    owner, written whole (a rename), so a reader never sees half."""
+    by_owner = {}
+    for owner, tree, why, idle in dirty:
+        by_owner.setdefault(owner, []).append((tree, why, idle))
+    lines = ["# %s: dirty worktrees unused for %g days or more, by owner, "
+             "at %s" % (PROG, days, time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                                  time.gmtime(now)))]
+    for owner in sorted(by_owner, key=lambda o: (-len(by_owner[o]), o)):
+        trees = by_owner[owner]
+        lines.append("")
+        lines.append("%s: %d" % (owner, len(trees)))
+        for tree, why, idle in sorted(trees):
+            lines.append("  %s  unused %.0f days: %s" % (tree, idle, why))
+    tmp = "%s.tmp-%d" % (path, os.getpid())
+    with open(tmp, "w") as handle:
+        handle.write("\n".join(lines) + "\n")
+    os.replace(tmp, path)
+
+
+def relay_sender(environ):
+    """A function (name, text) -> None when the relay took it, else why
+    not: forge-merger's sender (forge-router's poster, from the
+    configuration's `relay`), to an agent's sessions or to an address
+    as it is. Raises config.ConfigError without a configuration."""
+    project = config.load(environ=environ)
+    loader = importlib.machinery.SourceFileLoader(
+        "forge_merger", os.path.join(BIN, "forge-merger"))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    merger = importlib.util.module_from_spec(spec)
+    loader.exec_module(merger)
+    return merger.relay_sender(project, environ)
+
+
+def alert(roots, *, percent, usage, to, send, stamp, now, dry_run, err,
+          strays=()):
+    """--alert-percent: report each filesystem among `roots` still at
+    least `percent` used on stderr, and, with `to`, tell each name
+    through `send()` (a function returning the sender), at most once
+    every ALERT_EVERY_S, as `stamp` records. The stray caches cleared
+    (`strays`, [(path, KiB, idle hours, holder)]) go in the same
+    message, which is sent for them even when no filesystem is still
+    full. Returns the roots so full."""
+    full, devices = [], set()
+    for root in roots:
+        try:
+            device = os.stat(root).st_dev
+        except OSError:
+            continue
+        if device in devices:
+            continue
+        devices.add(device)
+        used = usage(root)
+        if used >= percent:
+            full.append((root, used))
+            err("%s: ALERT: %s is %.0f%% used after pruning (alert at %g%%)"
+                % (PROG, root, used, percent))
+    if not (full or strays) or not to or dry_run:
+        return full
+    last = last_scan(stamp)
+    # Stray caches cleared are told whenever there are some: they are
+    # rare, and each names what was deleted. Only "nearly full" waits.
+    if not strays and last is not None and now - last < ALERT_EVERY_S:
+        err("%s: alert already sent %.0f min ago; not again yet"
+            % (PROG, (now - last) / 60))
+        return full
+    text = "From: %s\n" % PROG
+    if full:
+        text += ("The disk is nearly full on %s, after pruning: %s. "
+                 "Builds there fail with no space left; clear build output "
+                 "by hand." % (socket.gethostname(), ", ".join(
+                     "%s %.0f%% used" % (root, used) for root, used in full)))
+    if strays:
+        text += ("%sCleared Cargo build output outside the worktrees on %s, "
+                 "under disk pressure:\n%s" % (
+                     "\n" if full else "", socket.gethostname(), "\n".join(
+                         "- %s (%.1f GB, unused %.0fh), in %s"
+                         % (path, kib / 1048576, idle, holder)
+                         for path, kib, idle, holder in strays)))
+    try:
+        sender = send()
+    except config.ConfigError as e:
+        err("%s: can't send the alert: no configuration (%s)" % (PROG, e))
+        return full
+    told = False
+    for name in to:
+        why = sender(name, text)
+        if why is None:
+            told = True
+            err("%s: alert sent to %s" % (PROG, name))
+        else:
+            err("%s: alert to %s not taken: %s" % (PROG, name, why))
+    if told:
+        mark_scan(stamp, now)
+    return full
+
+
+def main(argv=None, out=print, err=None, environ=None, **hooks):
+    err = err or (lambda m: print(m, file=sys.stderr))
+    environ = os.environ if environ is None else environ
+    parser = argparse.ArgumentParser(prog=PROG, description=__doc__.splitlines()[0])
+    parser.add_argument("--root", action="append", required=True,
+                        help="a directory whose subdirectories are worktrees (repeatable)")
+    parser.add_argument("--merged-hours", type=float, default=6,
+                        help="idle hours before clearing, when the pull request is finished (default 6)")
+    parser.add_argument("--idle-hours", type=float, default=48,
+                        help="idle hours before clearing otherwise (default 48)")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="report what would be cleared, delete nothing")
+    parser.add_argument("--shared", action="append", default=[],
+                        help="a directory whose tagged subdirectories are "
+                             "caches shared between worktrees (repeatable)")
+    parser.add_argument("--high-water", type=float,
+                        help="used percent of a root's filesystem at which "
+                             "to clear more, least recently used first")
+    parser.add_argument("--low-water", type=float,
+                        help="used percent to clear down to under pressure")
+    parser.add_argument("--pressure-floor-hours", type=float, default=1,
+                        help="under pressure, keep caches used this recently "
+                             "(default 1)")
+    parser.add_argument("--live-trim-hours", type=float,
+                        help="if that isn't enough, also trim the caches of "
+                             "worktrees in use: outputs unused this long")
+    parser.add_argument("--aged-cache", action="append", default=[],
+                        help="an untagged cache (such as GOCACHE) whose "
+                             "files are deleted once --aged-days old "
+                             "(repeatable)")
+    parser.add_argument("--aged-days", type=float, default=5,
+                        help="days unused before an --aged-cache file is "
+                             "deleted (default 5)")
+    parser.add_argument("--alert-percent", type=float, default=97,
+                        help="with --high-water, report a filesystem still "
+                             "this full after pruning (default 97)")
+    parser.add_argument("--alert-to", action="append", default=[],
+                        help="an agent or XMPP address told of such a "
+                             "filesystem through the relay (repeatable)")
+    parser.add_argument("--stray", action="append", default=[],
+                        help="under pressure, also clear idle Cargo build "
+                             "output found under this directory, outside "
+                             "the roots (repeatable; needs --high-water)")
+    parser.add_argument("--stray-depth", type=int, default=STRAY_DEPTH,
+                        help="how many levels below --stray to search "
+                             "(default %d)" % STRAY_DEPTH)
+    parser.add_argument("--remove-worktrees", type=float, metavar="DAYS",
+                        help="after the cache passes, remove each worktree "
+                             "unused for DAYS days that is clean, unlocked, "
+                             "no agent's, and whose commits are safe "
+                             "(designs/0075)")
+    parser.add_argument("--report-dirty", metavar="FILE",
+                        help="with --remove-worktrees, write the dirty "
+                             "worktrees it left, by owner, to FILE")
+    parser.add_argument("--every-minutes", type=float,
+                        help="skip the scan if every root is under "
+                             "--high-water and the last was this recent")
+    args = parser.parse_args(argv)
+    if args.merged_hours < 0 or args.idle_hours < args.merged_hours:
+        err("%s: need 0 <= --merged-hours <= --idle-hours" % PROG)
+        return 2
+    if (args.high_water is None) != (args.low_water is None):
+        err("%s: --high-water and --low-water go together" % PROG)
+        return 2
+    if args.high_water is not None and not (
+            0 < args.low_water <= args.high_water <= 100):
+        err("%s: need 0 < --low-water <= --high-water <= 100" % PROG)
+        return 2
+    if args.live_trim_hours is not None and (
+            args.high_water is None or args.live_trim_hours <= 0):
+        err("%s: --live-trim-hours must be > 0 and needs --high-water" % PROG)
+        return 2
+    if not 0 < args.alert_percent <= 100 or (
+            args.alert_to and args.high_water is None):
+        err("%s: --alert-percent must be above 0 and at most 100, and "
+            "--alert-to needs --high-water" % PROG)
+        return 2
+    if args.aged_days <= 0:
+        err("%s: --aged-days must be > 0" % PROG)
+        return 2
+    if args.pressure_floor_hours < 0 or (
+            args.every_minutes is not None and args.every_minutes <= 0):
+        err("%s: --pressure-floor-hours must be >= 0, --every-minutes > 0" % PROG)
+        return 2
+    if args.stray and (args.high_water is None or args.stray_depth < 1):
+        err("%s: --stray needs --high-water, and --stray-depth must be "
+            ">= 1" % PROG)
+        return 2
+    if args.remove_worktrees is not None and args.remove_worktrees <= 0:
+        err("%s: --remove-worktrees must be > 0" % PROG)
+        return 2
+    if args.report_dirty and args.remove_worktrees is None:
+        err("%s: --report-dirty needs --remove-worktrees" % PROG)
+        return 2
+    euid = hooks.pop("euid", None)
+    euid = os.geteuid() if euid is None else euid
+    if args.stray and euid == 0:
+        err("%s: --stray is not run as root; run it as the directory's "
+            "owner" % PROG)
+        return 2
+    roots = [os.path.expanduser(r) for r in args.root]
+    shared = [os.path.expanduser(r) for r in args.shared]
+    stray = []
+    for top in (os.path.expanduser(s) for s in args.stray):
+        if os.path.islink(top) or not os.path.isdir(top):
+            err("%s: --stray %s is not a directory" % (PROG, top))
+            return 2
+        if os.stat(top).st_uid != euid:
+            err("%s: --stray %s belongs to another user; not searched"
+                % (PROG, top))
+            continue
+        stray.append(top)
+    if stray:
+        devices = set()
+        for top in roots + shared:
+            try:
+                devices.add(os.stat(top).st_dev)
+            except OSError:
+                pass
+        for top in stray:
+            if os.stat(top).st_dev not in devices:
+                err("%s: --stray %s is on no --root's or --shared's "
+                    "filesystem, so it is never searched" % (PROG, top))
+    aged = [os.path.expanduser(r) for r in args.aged_cache]
+    for top in aged:
+        # A link as the cache itself would send the walk elsewhere, and
+        # "/" or the home directory is never a cache.
+        if os.path.islink(top) or not os.path.isdir(top) or \
+                os.path.realpath(top) in ("/", os.path.realpath(
+                    os.path.expanduser("~"))):
+            err("%s: --aged-cache %s is not a cache directory" % (PROG, top))
+            return 2
+    for root in roots + shared:
+        if not os.path.isdir(root):
+            err("%s: %s is not a directory" % (PROG, root))
+            return 2
+    if args.remove_worktrees is not None:
+        bad = forbidden_root(roots, environ)
+        if bad:
+            err("%s: --root %s overlaps %s; --remove-worktrees never "
+                "touches it" % (PROG, bad[0], bad[1]))
+            return 2
+    now = hooks.get("now")
+    now = time.time() if now is None else now
+    usage = hooks.get("usage", used_percent)
+    stamp = stamp_path(roots + shared, environ)
+    if args.every_minutes is not None:
+        last = last_scan(stamp)
+        calm = args.high_water is None or all(
+            usage(r) < args.high_water for r in roots + shared)
+        if calm and last is not None and now - last < args.every_minutes * 60:
+            out("%s: skipped, last full scan %.0f min ago and no root over "
+                "its high-water mark" % (PROG, (now - last) / 60))
+            return 0
+    repo = token = None
+    if "finished_of" not in hooks:
+        try:
+            project = config.load(environ=environ)
+            repo = project.repo
+            token = github.read_token(project, environ)
+        except config.ConfigError as e:
+            err("%s: no configuration (%s); judging every worktree by --idle-hours"
+                % (PROG, e))
+    send = hooks.pop("send", None)
+    git_run = hooks.pop("run", proc.sh)
+    merged_of = hooks.pop("merged_of", None)
+    agents = hooks.pop("agents", None)
+    reported = []
+    hooks = dict(hooks, now=now)
+    cleared, kept, kib = prune(
+        roots, dry_run=args.dry_run, merged_hours=args.merged_hours,
+        idle_hours=args.idle_hours, repo=repo, token=token, out=out,
+        shared=shared, high_water=args.high_water, low_water=args.low_water,
+        floor_hours=args.pressure_floor_hours,
+        live_trim_hours=args.live_trim_hours, stray=stray,
+        stray_depth=args.stray_depth, reported=reported, **hooks)
+    for top in aged:
+        trim_aged(top, args.aged_days * 86400, now=now,
+                  dry_run=args.dry_run, out=out)
+    if args.remove_worktrees is not None:
+        if merged_of is None:
+            def merged_of(branch):
+                return merged_pull_requests(repo, token, branch)
+        if agents is None:
+            agents = supervisor_agents(supervisor_roots(roots, environ))
+        busy = hooks.get("busy")
+        tally = remove_worktrees(
+            roots, days=args.remove_worktrees, dry_run=args.dry_run, now=now,
+            busy=busy_paths() if busy is None else busy, run=git_run,
+            agents=agents, merged_of=merged_of, high_water=args.high_water,
+            low_water=args.low_water, usage=usage, out=out)
+        if args.report_dirty:
+            write_dirty_report(args.report_dirty, tally.dirty,
+                               days=args.remove_worktrees, now=now)
+        out("%s: worktrees: %s %d (%.1f GB), left dirty %d, left unpushed "
+            "%d, left live %d, refused %d" % (
+                PROG, "would remove" if args.dry_run else "removed",
+                tally.removed, tally.kib / 1048576, len(tally.dirty),
+                tally.unpushed, tally.live, tally.refused))
+    if args.every_minutes is not None and not args.dry_run:
+        mark_scan(stamp, now)
+    if args.high_water is not None:
+        alert(roots + shared, percent=args.alert_percent, usage=usage,
+              to=args.alert_to,
+              send=(lambda: send) if send else (lambda: relay_sender(environ)),
+              stamp=os.path.join(os.path.dirname(stamp), "alert-" +
+                                 os.path.basename(stamp).split("-")[-1]),
+              now=now, dry_run=args.dry_run, err=err, strays=reported)
+    out("%s: %s %d, kept %d, %.1f GB" % (
+        PROG, "would clear" if args.dry_run else "cleared", cleared, kept, kib / 1048576))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

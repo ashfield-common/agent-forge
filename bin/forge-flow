@@ -1,0 +1,3618 @@
+#!/usr/bin/env python3
+"""Write a web page that says why merging is slow, from local records.
+
+    forge-flow [--state-dir DIR] --out DIR [--now TIME] [--github]
+               [--recent-trains N] [--checkout DIR]
+
+designs/0045. Reads what forge-pr-check, forge-merger and forge-router
+already write in a project's state directory (`--state-dir`, default
+~/.local/state/agent-forge/<project>/ from the configuration) and
+writes three files into `--out`:
+
+* `index.html`, one static page: no scripts, inline SVG and CSS bars,
+  light and dark, readable on a phone. Its hourly graphs cover the
+  last 24 whole hours, and an hour with no Merger record is a gap;
+* `flow.json`, every number on the page;
+* `flow-history.jsonl`, one line for each whole hour, appended once.
+
+It changes nothing else. The files it reads:
+
+* `pr-check/worker.log`: the `=== <time> worker ...` line that starts
+  each run (its slot, and `ahead` for a Merger prediction);
+* `pr-check/verdicts.log`: how each run ended (VERDICT, MAIN-GREEN,
+  MAIN-RED, STOPPED) and what was posted without a run (MATCHED,
+  COVERED). A helper host's run (designs/0066) has no header here: its
+  `VERDICT … host=<h>` line is a run of its own, on slot `<h> <tier>`,
+  begun `ran` seconds before the line, and a worker here that lost its
+  claim to it (CLAIM-LOST) ran nothing (agent-forge #753). Capacity
+  counts a helper's `slots` from checks.helpers.hosts;
+* `merger/merger.jsonl`: one record a Merger tick;
+* `merger/ahead.json` and `merger/handed-back.json`: the batch and the
+  hand-backs now;
+* `router/presence.jsonl`, if there is one: who was busy and idle.
+
+**The panels**, each over the last 1 h, 6 h and 24 h, with the 7 days
+up to now (or as much of them as the records hold) as a baseline. At a
+glance, first: merges an hour against the bar of 10, builds per merge
+((b) below, target about 1.1) and builds per merged pull request ((a),
+target about 2).
+
+1. Why so few merges: each Merger tick is put in one state, and the
+   time to the next tick counts to it (at most GAP; the rest is "Merger
+   not ticking"). In order of precedence: `merging` (the tick merged),
+   `culprit search` (the queue's first pull request is a member of a
+   batch whose top went red since), `waiting on a batch top` (it waits
+   on a pull request in a batch of two or more), `waiting on a head
+   check` (it waits on, or updated, a head outside such a batch),
+   `handed back` (every eligible pull request is back with its author),
+   `approved, all held` (approved pull requests, every one held: its
+   own head check pending or red, stacked, Blocked-by, an instance
+   check; the Merger has nothing it may merge, and the cause is in
+   panel 2's waiting list) and `nothing
+   eligible`. Minutes in each state, each hour.
+2. Flow: merges, arrivals (pull requests the build check first ran),
+   runs, hand-backs and re-cuts, each per hour; the pull requests
+   waiting now, by where they wait, the held ones by kind of hold
+   (`code owner` and designs/0058's `area` among them) with the median
+   minutes those holds have stood. A graph of merges each hour.
+3. Efficiency: (a) build-check runs per merged pull request, from its
+   first push to its merge: its head runs and the batch runs it was a
+   member of; (b) all runs started in the window per merge; pull
+   requests per merge slot (merges over the green runs they rested
+   on), sized 1, 2-3 and 4+; green batch tops on which all, part or
+   none of the batch merged. Graphs of (a), (b) and pull requests per
+   merge slot each hour.
+4. Rework: hand-backs told to every pull request, divided by the
+   merges (so not a per-pull-request rate), by cause, with those
+   repeating one already told for the same head apart; red head checks
+   that were `red(merge)` (a conflict) against the other reds; and the
+   batch tops' runs, green against red, since a red batch top is a red
+   no single head's check shows.
+5. Latency: first approval to merge, median and p90. Locally, the first
+   approval is when the Merger first listed the pull request as queued
+   or held. `--github` asks GitHub for the first approving review of
+   each merged pull request instead, kept in `approvals.json` in
+   `--out` so each is asked once. A graph of both each hour.
+6. Capacity: slot-hours by what they went on, against the slots times
+   the window; the CPU the build check used (pr-check/state.json's
+   step_cpu, as CPUs busy on average) against the host's physical cores
+   and logical CPUs, and CPU per head run, each window and each of the
+   last 7 days; the median wait for a slot and run time; how busy each
+   agent was, reviewers first. Graphs of the run time of heads and of
+   batch runs, mean and median, in 6-hour buckets over 7 days.
+7. Policy: who holds right of way and since when, the share of the
+   window it was held, the overdue count, and batch re-cuts an hour (a
+   tick whose batch is not the last one less what merged); re-cuts of a
+   started batch or train by cause (designs/0047: the Merger's
+   `train_events`, "other" when it names none), and, while
+   `merge.test_ahead.trains` is a dry run, the batch re-cuts a train
+   would not have made and the trains' own changes.
+
+Between panels 2 and 3, the recent trains (the last
+`--recent-trains`, default 8, from merger.jsonl: when each was cut, its
+carriages, what became of each member, merged, left, the culprit or
+re-cut, and of the train, merged, partly merged, red or re-cut, and how
+long it took; a member that left says why, from the Merger's TRAIN-LEFT,
+and only a red verdict on a top whose tree the train still predicted
+makes the train red, never a run stopped, or ended, after a member
+left it), the trains now (merger/ahead.json, drawn as
+trains: an engine, then each carriage, a base and the stacked layers
+boarding with it, a box; designs/0070's spare train, the `later`
+batch marked `"spare": true`, last and labelled so) and the stacks now (the last Merger record's
+`stacked on #N` holds, each a tree rooted at its base, with where the
+base waits and a status dot for each layer: green can merge, orange
+testing underway, red cannot merge; a pull request not approved yet
+whose own head waits in the build check's queue or runs there is
+orange, with its place). Then the build check's queue now
+(pr-check/state.json's `waiting`): what runs, and what waits in the
+order the build check takes it, from forge-pr-check's own next_head
+(oldest first without a configuration). Pull requests the Merger puts
+first are marked urgent (labels.urgent) or elevated (a red nightly's
+or default branch's fix, from nightly/nightly.json and
+pr-check/state.json, or right of way).
+
+With checks.quick (designs/0055, step 3), whose verdict lines end
+`tier=quick` or `tier=full`, each pull request has two contexts: the
+build check's queue says, for each head, what the quick check said of
+it and what the full one did (its train's state when it is in one),
+and each carriage's title says what the quick check said of its head.
+
+Also for designs/0047: approvals an hour (the first tick that listed
+each pull request), and pull requests per green batch top or train.
+
+Run it every 5 minutes from the build-check host's crontab, through
+forge-cron-run:
+
+    */5 * * * * FORGE_CRON_CHECKOUT=$HOME/widget-cron \\
+        $HOME/.local/bin/forge-cron-run forge-flow --out $HOME/flow/widget
+
+Serving the page is the host's business: point a static file server
+at `--out`, behind authentication.
+
+Exit status: 0 the page was written; 2 no configuration (without
+`--state-dir`) or no records.
+"""
+
+import argparse
+import bisect
+import collections
+import datetime
+import html
+import importlib.machinery
+import importlib.util
+import json
+import math
+import os
+import re
+import statistics
+import sys
+import urllib.parse
+
+BIN = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.dirname(BIN))
+from agent_forge import config, github, locks, nightly  # noqa: E402
+from agent_forge import numbers  # noqa: E402
+
+PROG = "forge-flow"
+
+
+def _load_tool(name):
+    loader = importlib.machinery.SourceFileLoader(
+        name.replace("-", "_"), os.path.join(BIN, name))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+# forge-stats' parsing and statistics, shared rather than copied.
+stats = _load_tool("forge-stats")
+parse_time = stats.parse_time
+percentile = stats.percentile
+
+HOUR = datetime.timedelta(hours=1)
+DAY = datetime.timedelta(days=1)
+# A tick's state lasts to the next tick, but no longer than this.
+GAP = datetime.timedelta(minutes=10)
+# A run's end is looked for this long after its start.
+MATCH_WINDOW = datetime.timedelta(hours=3)
+# A run with no end logged held its slot until the next run, at most this.
+OPEN_RUN = datetime.timedelta(hours=1)
+WINDOWS = (("1h", HOUR), ("6h", 6 * HOUR), ("24h", DAY))
+BASELINE = ("7d", 7 * DAY)
+LANE = "fast"
+# The prefix of a quick slot's name in a run's `slot` (designs/0055).
+QUICK = "quick-"
+HISTORY_DAYS = 7
+# The build-time graph's buckets, in hours.
+BUCKET_HOURS = 6
+
+MERGING = "merging"
+SEARCH = "culprit search"
+BATCH_WAIT = "waiting on a batch top"
+HEAD_WAIT = "waiting on a head check"
+HANDED = "handed back"
+HELD = "approved, all held"
+# The name this state had before; history lines written then still use it.
+LEGACY_STATES = {"eligible but held": HELD}
+NOTHING = "nothing eligible"
+NO_TICKS = "Merger not ticking"
+STATES = (MERGING, SEARCH, BATCH_WAIT, HEAD_WAIT, HANDED, HELD, NOTHING,
+          NO_TICKS)
+UPDATES = ("UPDATE", "STACK-UPDATE", "RESTACK", "RETARGET")
+
+STACKED_RE = re.compile(r"stacked on #(\d+)")
+# A layer whose base merged.
+MERGED_BELOW_RE = re.compile(r"stacked on #(\d+), which merged")
+# A layer held for the one below it and nothing of its own.
+STACKED_ONLY_RE = re.compile(r"^stacked on #(\d+)$")
+# Words in a hold that say a check or a train's run is still to come:
+# testing is underway, rather than the pull request being unable to
+# merge.
+UNDERWAY = ("pending", "expected", "(absent)", "waits for the new batch",
+            "in a train of")
+# How many recent trains the page tells the story of (--recent-trains).
+RECENT_TRAINS = 8
+# What a train event in merger.jsonl says, when a train was cut again.
+RECUT_SAYS = {"main moved": "the default branch moved to a tree no train "
+              "predicted", "urgent": "an urgent pull request went first",
+              "left": "a member left"}
+# A layer's status dot on the page, and a pull request's priority.
+GREEN, ORANGE, RED = "green", "orange", "red"
+URGENT, ELEVATED = "urgent", "elevated"
+# A run's header: `slot N`, `quick slot N` (designs/0055) or `fast lane`,
+# then ` ahead` for a Merger prediction, then the tier forge-pr-check
+# adds with checks.quick (` quick` or ` full`).
+HEADER_RE = re.compile(r"^=== (\S+) worker (?:#(\d+)|main) ([0-9a-f]+) "
+                       r"(?:(quick )?slot (\d+)|fast lane)( ahead)?"
+                       r"(?: (?:quick|full))? ===")
+# A worker that lost its claim on a head to a helper (designs/0066): it
+# ran nothing, and the helper's VERDICT line is the head's run.
+CLAIM_LOST_RE = re.compile(r"^(\S+) CLAIM-LOST #(\d+) ([0-9a-f]+) to (\S+)")
+HOST_RE = re.compile(r" host=(\S+)\s*$")
+STOPPED_RE = re.compile(r"^(\S+) STOPPED (?:#(\d+)|main) ([0-9a-f]+) "
+                        r"after (\d+)s")
+MATCHED_AHEAD_RE = re.compile(
+    r"^(\S+) MATCHED #(\d+) ([0-9a-f]+): its tree tested green as the "
+    r"Merger's prediction for #(\d+) ([0-9a-f]+)")
+MATCHED_HEAD_RE = re.compile(
+    r"^(\S+) MATCHED #(\d+) ([0-9a-f]+): its tree tested green as "
+    r"#(\d+)'s head ([0-9a-f]+)")
+MAIN_MATCHED_RE = re.compile(r"^(\S+) MAIN-GREEN main ([0-9a-f]+): matched")
+COVERED_RE = re.compile(
+    r"^(\S+) COVERED #(\d+) ([0-9a-f]+): the top of the Merger's batch "
+    r"#(\d+)\.\.#(\d+) tested green as ([0-9a-f]+)")
+# What a hold says, as the page groups them: regular expressions, each
+# searched for in the Merger's reason.
+HOLDS = (("stacked", ("stacked on",)),
+         ("right of way", ("right of way",)),
+         ("conflicts with one ahead", ("ahead of it in the queue",)),
+         ("review after the approval", ("after the approval",)),
+         ("code owner", (r"^waits for (a )?code owner",)),
+         # designs/0058: `waits for UIReviewer (web/**): web/a.txt`.
+         ("area", (r"^waits for an area's reviewer",
+                   r"^waits for \S+( or \S+)* \(")))
+
+
+def iso(when):
+    return when.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def stamp(when):
+    return when.strftime("%Y-%m-%dT%H:%MZ")
+
+
+def ratio(a, b, digits=2):
+    return round(a / b, digits) if b else None
+
+
+def spread(values):
+    """{n, median, p90} of a list of numbers."""
+    return {"n": len(values), "median": percentile(values, 50),
+            "p90": percentile(values, 90)}
+
+
+def read_lines(path):
+    return stats.read_lines(path)
+
+
+def load_json(path, default):
+    try:
+        with open(path) as handle:
+            return json.load(handle)
+    except (OSError, ValueError):
+        return default
+
+
+# ---------------------------------------------------------------- runs
+
+def read_starts(lines, until):
+    """The build check's runs, from worker.log's header lines, in order:
+    {t, pr, sha, slot, kind}, kind one of head, fast, ahead and main."""
+    runs = []
+    for line in lines:
+        if not line.startswith("=== "):
+            continue
+        got = HEADER_RE.match(line)
+        if got is None:
+            continue
+        try:
+            at = parse_time(got.group(1))
+        except ValueError:
+            continue
+        if at >= until:
+            continue
+        pr = int(got.group(2)) if got.group(2) else None
+        number = got.group(5)
+        kind = ("main" if pr is None else "ahead" if got.group(6)
+                else "fast" if number is None else "head")
+        # A quick slot is named apart from the full slot of its number.
+        slot = (LANE if number is None
+                else QUICK + number if got.group(4) else number)
+        runs.append({"t": at, "pr": pr, "sha": got.group(3),
+                     "slot": slot, "kind": kind})
+    runs.sort(key=lambda r: r["t"])
+    return runs
+
+
+def line_tier(line):
+    """designs/0055: "quick" or "full", the tier a verdicts.log line
+    ends with (forge-pr-check writes one only with checks.quick), or
+    None."""
+    got = stats.TIER_RE.search(line)
+    return got.group(1) if got else None
+
+
+def read_verdicts(lines, until):
+    """(ends, events) from verdicts.log. `ends` is {(kind, pr, sha10):
+    [end]}, how runs ended, kind head, ahead or main; `events` is {(pr,
+    sha10): [(time, basis)]}, each green a head could merge on, basis
+    the run that made it green: ("head", pr, sha10) or ("ahead", top's
+    pr, top's sha10)."""
+    ends = collections.defaultdict(list)
+    events = collections.defaultdict(list)
+    for line in lines:
+        got = stats.VERDICT_RE.match(line)
+        if got:
+            at = parse_time(got.group(1))
+            if at >= until:
+                continue
+            who = got.group(3)
+            pr = None if who == "main" else int(who[1:])
+            sha = got.group(4)[:10]
+            kind = ("main" if pr is None else "ahead" if got.group(2)
+                    else "head")
+            ends[(kind, pr, sha)].append({
+                "t": at, "res": got.group(5),
+                "steps": (got.group(6) or "").strip("()"),
+                "waited": int(got.group(7)) if got.group(7) else None,
+                "ran": int(got.group(8)) if got.group(8) else 0,
+                "tier": line_tier(line), "host": line_host(line)})
+            if kind == "head" and got.group(5) == "green":
+                events[(pr, sha)].append((at, ("head", pr, sha)))
+            continue
+        got = stats.MAIN_RE.match(line)
+        if got:
+            at = parse_time(got.group(1))
+            if at < until:
+                ends[("main", None, got.group(3)[:10])].append({
+                    "t": at, "res": got.group(2).lower(), "steps": "",
+                    "waited": int(got.group(4)), "ran": int(got.group(5)),
+                    "tier": line_tier(line)})
+            continue
+        got = MAIN_MATCHED_RE.match(line)
+        if got:
+            at = parse_time(got.group(1))
+            if at < until:
+                ends[("main", None, got.group(2)[:10])].append(matched_end(at))
+            continue
+        got = CLAIM_LOST_RE.match(line)
+        if got:
+            at = parse_time(got.group(1))
+            if at < until:
+                ends[("head", int(got.group(2)), got.group(3)[:10])].append(
+                    {"t": at, "res": "claim lost", "steps": "",
+                     "waited": None, "ran": 0, "lost_to": got.group(4)})
+            continue
+        got = STOPPED_RE.match(line)
+        if got:
+            at = parse_time(got.group(1))
+            if at >= until:
+                continue
+            pr = int(got.group(2)) if got.group(2) else None
+            end = {"t": at, "res": "stopped", "steps": "", "waited": None,
+                   "ran": int(got.group(4))}
+            for kind in (("head", "ahead") if pr else ("main",)):
+                ends[(kind, pr, got.group(3)[:10])].append(end)
+            continue
+        for regex, basis in ((MATCHED_AHEAD_RE, "ahead"),
+                             (MATCHED_HEAD_RE, "head")):
+            got = regex.match(line)
+            if got:
+                at = parse_time(got.group(1))
+                if at < until:
+                    key = (int(got.group(2)), got.group(3)[:10])
+                    events[key].append(
+                        (at, (basis, int(got.group(4)), got.group(5)[:10])))
+                    ends[("head",) + key].append(matched_end(at))
+                break
+        else:
+            got = COVERED_RE.match(line)
+            if got:
+                at = parse_time(got.group(1))
+                if at < until:
+                    key = (int(got.group(2)), got.group(3)[:10])
+                    events[key].append((at, ("ahead", int(got.group(5)),
+                                             got.group(6)[:10])))
+                    ends[("head",) + key].append(matched_end(at))
+    for key in ends:
+        ends[key].sort(key=lambda e: e["t"])
+    for key in events:
+        events[key].sort(key=lambda e: e[0])
+    return ends, events
+
+
+def line_host(line):
+    """agent-forge #703: the helper host a VERDICT line ends with
+    (` host=<h>`), which ran it; None for this host's own runs."""
+    got = HOST_RE.search(line)
+    return got.group(1) if got else None
+
+
+def helper_runs(ends, until):
+    """agent-forge #753: a run for each helper's VERDICT line, since a
+    helper's run has no header in this host's worker.log. It started
+    `ran` seconds before the line, on slot `<host> <tier>`, and carries
+    its own end (`own_end`). A line without `ran` (a conflict) can't be
+    placed and is left out."""
+    runs = []
+    for (kind, pr, sha10), got in ends.items():
+        for end in got:
+            if not end.get("host") or not end["ran"]:
+                continue
+            at = end["t"] - datetime.timedelta(seconds=end["ran"])
+            if at >= until:
+                continue
+            runs.append({"t": at, "pr": pr, "sha": sha10,
+                         "slot": "%s %s" % (end["host"],
+                                            end.get("tier") or "full"),
+                         "kind": kind, "host": end["host"],
+                         "own_end": end})
+    return runs
+
+
+def matched_end(at):
+    """The end of a run that found its tree already green and posted
+    without building (MATCHED, COVERED): it is not counted as a run."""
+    return {"t": at, "res": "matched", "steps": "", "waited": None,
+            "ran": 0}
+
+
+def match_runs(runs, ends, now):
+    """Give each run its end (or None), its slot time `dur` in seconds,
+    and `nth`, how many runs of the same kind, pull request and commit
+    came before it (0 for a first run)."""
+    pointer = {}
+    seen = collections.Counter()
+    for run in runs:
+        if "own_end" in run:
+            run["end"] = run.pop("own_end")
+            same = (run["kind"], run["pr"], run["sha"][:10])
+            run["nth"] = seen[same]
+            seen[same] += 1
+            continue
+        kind = "head" if run["kind"] == "fast" else run["kind"]
+        key = (kind, run["pr"], run["sha"][:10])
+        # A helper's end is its own run's (helper_runs), not this host's.
+        found = [e for e in ends.get(key, []) if not e.get("host")]
+        i = pointer.get(key, 0)
+        while i < len(found) and found[i]["t"] < run["t"]:
+            i += 1
+        if i < len(found) and found[i]["t"] - run["t"] <= MATCH_WINDOW:
+            run["end"] = found[i]
+            i += 1
+        else:
+            run["end"] = None
+        pointer[key] = i
+        same = (run["kind"], run["pr"], run["sha"][:10])
+        run["nth"] = seen[same]
+        # A worker that lost its claim ran nothing: the helper's run of
+        # the same commit is the first.
+        if not (run["end"] and run["end"]["res"] == "claim lost"):
+            seen[same] += 1
+    by_slot = collections.defaultdict(list)
+    for run in runs:
+        by_slot[run["slot"]].append(run)
+    for slot_runs in by_slot.values():
+        for i, run in enumerate(slot_runs):
+            if run["end"] is not None:
+                run["dur"] = (run["end"]["t"] - run["t"]).total_seconds()
+                continue
+            later = slot_runs[i + 1]["t"] if i + 1 < len(slot_runs) else now
+            run["dur"] = max(0.0, min(later - run["t"], OPEN_RUN)
+                             .total_seconds())
+            run["open"] = i + 1 == len(slot_runs)
+
+
+def category(run):
+    """What a run's slot time went on."""
+    res = run["end"]["res"] if run["end"] else None
+    if res == "stopped":
+        return "stopped or superseded"
+    if res == "claim lost":
+        return "lost to a helper"
+    if run["nth"]:
+        return "rerun"
+    if run["kind"] == "main":
+        return "main"
+    if run["kind"] == LANE:
+        return "fast lane"
+    what = "batch" if run["kind"] == "ahead" else "head"
+    if res is None:
+        return "running" if run.get("open") else "no end logged"
+    return "%s %s" % (what, res)
+
+
+def built(run):
+    """Whether a run built and tested to a verdict, so its run time
+    counts."""
+    end = run["end"]
+    return bool(end and end["res"] in ("green", "red") and end["ran"])
+
+
+def mean(values, digits=0):
+    if not values:
+        return None
+    got = round(sum(values) / len(values), digits)
+    return int(got) if digits == 0 else got
+
+
+# What a run is, for its run time: a head (the fast lane's too), a
+# batch (the Merger's prediction) or the default branch.
+RUN_KINDS = (("head", ("head", LANE)), ("batch", ("ahead",)),
+             ("main", ("main",)))
+
+
+def run_times(runs):
+    """{head, batch, main: {n, mean, median, p90}}: the run time in
+    seconds of the runs that built to a verdict, by kind."""
+    out = {}
+    for name, kinds in RUN_KINDS:
+        ran = [r["end"]["ran"] for r in runs
+               if r["kind"] in kinds and built(r)]
+        out[name] = dict(spread(ran), mean=mean(ran))
+    return out
+
+
+# ------------------------------------------------------------- records
+
+def read_records(path, since, until):
+    """merger.jsonl's records from `since` to before `until`, in order,
+    each with its time as `_t`."""
+    low, high = iso(since), iso(until)
+    records = []
+    for line in read_lines(path):
+        i = line.find('"at": "')
+        if i >= 0 and not low <= line[i + 7:i + 27] < high:
+            continue
+        try:
+            record = json.loads(line)
+            record["_t"] = parse_time(record["at"])
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+        if since <= record["_t"] < until:
+            records.append(record)
+    records.sort(key=lambda r: r["_t"])
+    return records
+
+
+def merged(record):
+    return [d.get("pr") for d in record.get("decisions") or []
+            if d.get("action") == "MERGE"
+            and d.get("result", "done") == "done"]
+
+
+def tick_state(record, searching):
+    """The state one Merger tick was in; see the module docstring."""
+    if merged(record):
+        return MERGING
+    if searching:
+        return SEARCH
+    batch = record.get("batch") or []
+    for decision in record.get("decisions") or []:
+        action = decision.get("action")
+        if action == "WAIT":
+            if len(batch) > 1 and decision.get("pr") in batch:
+                return BATCH_WAIT
+            return HEAD_WAIT
+        if action in UPDATES:
+            return HEAD_WAIT
+    if record.get("queue"):
+        return HANDED
+    if record.get("held"):
+        return HELD
+    return NOTHING
+
+
+def segment(record, pr):
+    """The members of the batch whose top is `pr`, from the tick a run
+    started under: the batch or later batch holding it, up to it."""
+    if record is None:
+        return [pr]
+    for part in [record.get("batch") or []] + list(record.get("later")
+                                                   or []):
+        if pr in part:
+            return list(part[:part.index(pr) + 1])
+    return [pr]
+
+
+def hold_kind(reason):
+    for kind, needles in HOLDS:
+        if any(re.search(n, reason) for n in needles):
+            return kind
+    return "other"
+
+
+def carriages_of(entries, below):
+    """A train's entries (ahead.json's, in order) as carriages, lists of
+    pull request numbers: a base and the stacked layers that board with
+    it. ahead.json names each entry's carriage by its first pull
+    request (`carriage`); without that, a pull request held as stacked
+    on the one before it (`below`, {pr: the pr under it}) rides in that
+    one's carriage."""
+    named = all(e.get("carriage") is not None for e in entries)
+    out = []
+    for e in entries:
+        if out and (e["carriage"] == out[-1][0]["carriage"] if named
+                    else below.get(e["pr"]) == out[-1][-1]["pr"]):
+            out[-1].append(e)
+        else:
+            out.append([e])
+    return [[e["pr"] for e in car] for car in out]
+
+
+def _since(entry):
+    return str(entry.get("since") or "")
+
+
+def check_queue(state_dir, now, project=None, checkout=None):
+    """The build check's queue now, from pr-check/state.json: what is
+    running (`running`), what waits in the order its next ticks take it
+    (`queue`), what it holds (`held`, with why) and what it gave up on
+    (`given_up`). The order is forge-pr-check's own next_head, configured
+    from `project`, with the Merger's first pull request, blocked ones
+    and resolve slots as it reads them; without a configuration, or if
+    that fails, oldest first (`ordered_by` says which). The Merger's
+    predictions, which take slots before most heads, are not in it.
+    Each entry: pr (0 for the default branch), sha, since, waited
+    (minutes), approved, urgent, held, scoped (its slow steps)."""
+    state = load_json(os.path.join(state_dir, "pr-check", "state.json"),
+                      {}) or {}
+    waiting = state.get("waiting")
+    if not isinstance(waiting, dict):
+        waiting = {}
+    waiting = {s: w for s, w in waiting.items() if isinstance(w, dict)}
+
+    def item(sha):
+        w = waiting[sha]
+        try:
+            waited = round((now - parse_time(w["since"])).total_seconds()
+                           / 60)
+        except (KeyError, TypeError, ValueError, AttributeError):
+            waited = None
+        return {"pr": w.get("pr") or 0, "sha": sha[:10],
+                "since": w.get("since"), "waited": waited,
+                "started": w.get("started"),
+                "approved": bool(w.get("approved")),
+                "urgent": bool(w.get("urgent")),
+                "author": w.get("author"),
+                "held": w.get("held"),
+                "scoped": list(w.get("lane_scoped") or [])}
+    running = [s for s, w in waiting.items() if w.get("started")]
+    gave_up = [s for s, w in waiting.items() if not w.get("started") and (
+        w.get("errors", 0) >= 3 or w.get("faults", 0) >= 3)]
+    held = [s for s, w in waiting.items() if w.get("held")
+            and s not in running and s not in gave_up]
+    rest = [s for s in waiting if s not in running and s not in gave_up
+            and s not in held]
+    ordered, by = None, "oldest first"
+    if project is not None and rest:
+        try:
+            ordered = _check_order(waiting, rest, now, project, state_dir,
+                                   checkout)
+            by = "the build check's own order"
+        except Exception:  # noqa: BLE001 - the page falls back, not fails
+            ordered = None
+    if ordered is None:
+        ordered = sorted(rest, key=lambda s: (
+            waiting[s].get("errors", 0), not waiting[s].get("urgent"),
+            bool(waiting[s].get("main")), _since(waiting[s]), s))
+    return {"at": stamp(now), "ordered_by": by,
+            "running": [item(s) for s in sorted(
+                running, key=lambda s: str(waiting[s].get("started")))],
+            "queue": [item(s) for s in ordered],
+            "held": [item(s) for s in sorted(held, key=lambda s: _since(
+                waiting[s]))],
+            "given_up": [item(s) for s in gave_up]}
+
+
+def _check_order(waiting, rest, now, project, state_dir, checkout):
+    """`rest` in the order forge-pr-check's next_head picks them, one
+    pick after another as if each started."""
+    pc = _load_tool("forge-pr-check")
+    pc.configure(project)
+    merger_dir = os.path.join(state_dir, "merger")
+    first_pr = pc.merger_first(merger_dir, now)
+    blocked = pc.merger_blocked(merger_dir, now)
+    unblocks = pc.merger_unblocks(merger_dir, now) \
+        if hasattr(pc, "merger_unblocks") else set()
+    slotted, slot_queued = pc.merger_resolutions(merger_dir, now) \
+        if hasattr(pc, "merger_resolutions") else (set(), set())
+    try:
+        predicted = {e["pr"] for e in pc.merger_ahead(merger_dir, now,
+                                                       checkout)}
+    except Exception:  # noqa: BLE001 - only an ordering hint
+        predicted = set()
+    state = {"waiting": {s: dict(waiting[s]) for s in rest}}
+    for w in state["waiting"].values():
+        w.pop("started", None)
+    taken, out = set(slot_queued), []
+    while True:
+        pick = pc.next_head(state, taken, first_pr, now, (), False,
+                            blocked, predicted, unblocks, slotted)
+        if pick is None:
+            break
+        out.append(pick[0])
+        taken.add(pick[0])
+    out += [s for s in rest if s not in out]
+    return out
+
+
+
+def covered_by_trains(queue, trains):
+    """`queue` (check_queue) with the heads of pull requests in a train
+    the Merger cut moved from `queue` to `held`: the build check holds
+    such a head while its train's top is checked for it (designs/0032),
+    but doesn't keep that hold in state.json."""
+    where = {}
+    for t in trains or ():
+        if t.get("train") is None:
+            continue
+        for pr in t.get("prs") or ():
+            where.setdefault(pr, t)
+    keep = []
+    for i in queue.get("queue") or []:
+        t = where.get(i["pr"])
+        if t is None:
+            keep.append(i)
+            continue
+        i = dict(i, held="in train %d (%s): its top's run is checked "
+                 "for it" % (t["train"], t.get("state")))
+        queue.setdefault("held", []).append(i)
+    queue["queue"] = keep
+    return queue
+
+
+def with_contexts(queue, flow, trains):
+    """designs/0055: `queue` (check_queue) with each pull request's head
+    given its two contexts, while the records carry tiers: `quick`, what
+    the quick check said of the head, and `full`, its train's state when
+    it is in one, else what a full run said of the head. Unchanged
+    without tiers."""
+    if not flow.tiered or not queue:
+        return queue
+    in_train = {}
+    for t in trains or ():
+        if t.get("train") is None:
+            continue
+        for pr in t.get("prs") or ():
+            in_train.setdefault(pr, t)
+    for part in ("running", "queue", "held", "given_up"):
+        for i in queue.get(part) or ():
+            if not i.get("pr"):
+                continue
+            i["quick"] = flow.context(i["pr"], i["sha"], "quick")
+            t = in_train.get(i["pr"])
+            i["full"] = ("train %s: %s" % (t["train"], t["state"]) if t
+                         else flow.context(i["pr"], i["sha"], "full"))
+    return queue
+
+
+def read_cpu_runs(state_dir):
+    """[(start, CPU-seconds, kind)] of the build check's runs, from
+    pr-check/state.json's results, oldest first. kind: "head" for a pull
+    request's head, "ahead" for a Merger prediction, "main" for the
+    default branch. A result without step_cpu is left out."""
+    got = load_json(os.path.join(state_dir, "pr-check", "state.json"), {})
+    results = (got or {}).get("results") if isinstance(got, dict) else None
+    out = []
+    for entry in (results or {}).values():
+        if not isinstance(entry, dict):
+            continue
+        cpu = entry.get("step_cpu")
+        if not isinstance(cpu, dict) or not cpu:
+            continue
+        try:
+            at = parse_time(entry["started"])
+            total = sum(float(v) for v in cpu.values())
+        except (KeyError, TypeError, ValueError, AttributeError):
+            continue
+        kind = "ahead" if entry.get("ahead") else (
+            "head" if entry.get("pr") and not entry.get("main") else "main")
+        out.append((at, total, kind))
+    out.sort(key=lambda r: r[0])
+    return out
+
+
+def host_cpus(root="/sys/devices/system/cpu"):
+    """(logical CPUs, physical cores) of this host; cores counts each
+    distinct thread_siblings_list once, or is the CPU count when that
+    can't be read."""
+    cpus = os.cpu_count() or 0
+    seen = set()
+    try:
+        for name in os.listdir(root):
+            if not re.match(r"cpu\d+$", name):
+                continue
+            try:
+                with open(os.path.join(root, name, "topology",
+                                       "thread_siblings_list")) as h:
+                    seen.add(h.read().strip())
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return cpus, (len(seen) or cpus)
+
+class Flow:
+    """Every record, parsed once and indexed by time."""
+
+    def __init__(self, state_dir, now, slots=None, reviewers=(),
+                 approvals=None, labelled=None, helper_slots=None):
+        self.now = now
+        self.state_dir = state_dir
+        # The build check's queue (check_queue), when main() read it.
+        self.queue = None
+        # Each build-check run's CPU (pr-check/state.json's results:
+        # step_cpu), by start: (start, CPU-seconds, kind).
+        self.cpu_runs = read_cpu_runs(state_dir)
+        self.cpu_times = [r[0] for r in self.cpu_runs]
+        # What the host has: logical CPUs and physical cores.
+        self.host_cpus, self.host_cores = host_cpus()
+        # The open pull requests carrying labels.urgent, from GitHub
+        # (--github), or None to infer them from ahead.json.
+        self.labelled = labelled
+        self.start = now - BASELINE[1] - DAY
+        pr_dir = os.path.join(state_dir, "pr-check")
+        merger_dir = os.path.join(state_dir, "merger")
+        self.runs = read_starts(read_lines(os.path.join(
+            pr_dir, "worker.log")), now)
+        ends, self.events = read_verdicts(read_lines(os.path.join(
+            pr_dir, "verdicts.log")), now)
+        # designs/0055: the verdicts by run, and whether any has a tier
+        # (checks.quick on), for each pull request's two contexts.
+        self.ends = ends
+        self.tiered = any(e.get("tier") for got in ends.values()
+                          for e in got)
+        self.runs += helper_runs(ends, now)
+        self.runs.sort(key=lambda r: r["t"])
+        match_runs(self.runs, ends, now)
+        self.arrived = {}
+        for run in self.runs:
+            if run["kind"] in ("head", LANE):
+                self.arrived.setdefault(run["pr"], run["t"])
+        # A worker that posted without building ran nothing.
+        self.runs = [r for r in self.runs
+                     if not (r["end"] and r["end"]["res"] == "matched")]
+        self._backs = None
+        self.records = read_records(os.path.join(
+            merger_dir, "merger.jsonl"), self.start, now)
+        self.ahead = load_json(os.path.join(merger_dir, "ahead.json"), {})
+        self.handed_back = load_json(os.path.join(
+            merger_dir, "handed-back.json"), {})
+        self.presence = read_lines(os.path.join(
+            state_dir, "router", "presence.jsonl"))
+        self.reviewers = set(reviewers)
+        self.approvals = {} if approvals is None else approvals
+        self.run_times = [r["t"] for r in self.runs]
+        self.tick_times = [r["_t"] for r in self.records]
+        self.slots = slots or self._slots_seen()
+        self.quick_slots = self._quick_slots_seen()
+        # {helper host: slots}: checks.helpers.hosts' `slots`, else what
+        # its runs show.
+        self.helper_slots = dict(self._helper_slots_seen(),
+                                 **(helper_slots or {}))
+        self._index()
+
+    def _slots_seen(self):
+        recent = [r["slot"] for r in self.runs[bisect.bisect_left(
+            self.run_times, self.now - BASELINE[1]):]]
+        return max((int(s) for s in recent if s.isdigit()), default=1)
+
+    def _quick_slots_seen(self):
+        """How many quick slots (designs/0055) ran in the baseline."""
+        return len({r["slot"] for r in self.runs[bisect.bisect_left(
+            self.run_times, self.now - BASELINE[1]):]
+            if r["slot"].startswith(QUICK)})
+
+    def _helper_slots_seen(self):
+        """{host: how many runs it ran at once at most} for each helper
+        in the baseline, for a helper the configuration doesn't give
+        `slots` for. Its runs are placed by when this host took their
+        records, so this can overstate it."""
+        events = collections.defaultdict(list)
+        for run in self.runs[bisect.bisect_left(
+                self.run_times, self.now - BASELINE[1]):]:
+            if run.get("host") and run["end"]:
+                events[run["host"]] += [(run["t"], 1), (run["end"]["t"], -1)]
+        most = {}
+        for slot, got in events.items():
+            busy = top = 0
+            for _, step in sorted(got):
+                busy += step
+                top = max(top, busy)
+            most[slot] = top
+        return most
+
+    def tick_at(self, when):
+        i = bisect.bisect_right(self.tick_times, when) - 1
+        return self.records[i] if i >= 0 else None
+
+    def _index(self):
+        heads, batches = collections.defaultdict(list), \
+            collections.defaultdict(list)
+        searches = []
+        for run in self.runs:
+            if run["kind"] in ("head", LANE):
+                heads[run["pr"]].append(run["t"])
+            elif run["kind"] == "ahead":
+                run["members"] = segment(self.tick_at(run["t"]), run["pr"])
+                for pr in run["members"]:
+                    batches[pr].append(run["t"])
+                end = run["end"]
+                if end and end["res"] == "red" and len(run["members"]) > 1:
+                    searches.append((end["t"], set(run["members"])))
+        self.head_runs, self.batch_runs = heads, batches
+        searches.sort(key=lambda s: s[0])
+        # The Merger's ticks: merges, hand-backs, states.
+        self.merges, self.hand_backs, self.first_approved = [], [], {}
+        told = set()
+        suspects, k = None, 0
+        spans, previous = [], None
+        self.recut_times = []
+        for i, record in enumerate(self.records):
+            at = record["_t"]
+            for pr in list(record.get("queue") or []) + [
+                    int(n) for n in (record.get("held") or {})]:
+                self.first_approved.setdefault(pr, at)
+            done = merged(record)
+            for d in record.get("decisions") or []:
+                if d.get("action") == "MERGE" and d.get("pr") in done:
+                    self.merges.append({"t": at, "pr": d.get("pr"),
+                                        "head": d.get("head") or "",
+                                        "train_pr": d.get("train_pr")})
+                elif d.get("action") == "HAND-BACK" and \
+                        d.get("result") == "done":
+                    key = (d.get("pr"), d.get("head"))
+                    self.hand_backs.append({
+                        "t": at, "pr": d.get("pr"),
+                        "cause": stats.cause_of(d.get("reason") or ""),
+                        "repeat": key in told})
+                    told.add(key)
+            while k < len(searches) and searches[k][0] <= at:
+                suspects = searches[k][1]
+                k += 1
+            queue = record.get("queue") or []
+            if suspects and not (queue and queue[0] in suspects):
+                suspects = None
+            searching = bool(suspects)
+            if i == len(self.records) - 1 and (
+                    self.ahead.get("batch") or {}).get("suspects"):
+                searching = True
+            state = tick_state(record, searching)
+            record["_state"] = state
+            later = (self.records[i + 1]["_t"] if i + 1 < len(self.records)
+                     else self.now)
+            spans.append((at, min(later, at + GAP), state))
+            if later - at > GAP:
+                spans.append((at + GAP, later, NO_TICKS))
+            batch = record.get("batch") or []
+            if previous and batch:
+                gone = set(done) | set(merged(self.records[i - 1]))
+                if batch != [p for p in previous if p not in gone]:
+                    self.recut_times.append(at)
+            previous = batch
+        if self.records and self.records[0]["_t"] > self.start:
+            spans.insert(0, (self.start, self.records[0]["_t"], NO_TICKS))
+        self.spans = spans
+        self.span_starts = [s[0] for s in spans]
+        self.merge_times = [m["t"] for m in self.merges]
+        # What each merge rested on, and what merged on each green run.
+        self.merged_on = collections.defaultdict(list)
+        for m in self.merges:
+            m["basis"] = self.basis(m)
+            self.merged_on[m["basis"]].append(m["pr"])
+        self.presence_spans = self._presence()
+
+    def basis(self, merge):
+        """The green run a merge rested on: ("head", pr, sha10),
+        ("ahead", top, sha10), ("train", train_pr, ""), or ("unknown",
+        pr, head10). A member merged inside a train pull request
+        (`train_merge`) rests on that train: its own head has no run
+        of its own to find, and each member counted as a slot of one
+        (2026-11-15: pull requests per slot read exactly 1 every hour)."""
+        if merge.get("train_pr") is not None:
+            return ("train", merge["train_pr"], "")
+        def last(key):
+            found = [b for t, b in self.events.get(key, ())
+                     if t <= merge["t"]]
+            return found[-1] if found else None
+        head = merge["head"][:10]
+        got = last((merge["pr"], head))
+        if got and got[0] == "head" and got[1] != merge["pr"]:
+            got = last(got[1:]) or got
+        return got or ("unknown", merge["pr"], head)
+
+    def _presence(self):
+        """{name: [(start, end, status)]} from presence.jsonl."""
+        spans, open_ = collections.defaultdict(list), {}
+        for line in self.presence:
+            try:
+                rec = json.loads(line)
+                name, at = rec["name"], parse_time(rec["at"])
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue
+            if at >= self.now:
+                continue
+            if name in open_:
+                start, status = open_.pop(name)
+                spans[name].append((start, at, status))
+            open_[name] = (at, rec.get("status") or "unknown")
+        for name, (start, status) in open_.items():
+            spans[name].append((start, self.now, status))
+        return spans
+
+    # ------------------------------------------------------ figures
+
+    def state_minutes(self, since, until):
+        totals = dict.fromkeys(STATES, 0.0)
+        i = max(0, bisect.bisect_right(self.span_starts, since) - 1)
+        while i < len(self.spans) and self.spans[i][0] < until:
+            a, b, state = self.spans[i]
+            lo, hi = max(a, since), min(b, until)
+            if hi > lo:
+                totals[state] += (hi - lo).total_seconds() / 60
+            i += 1
+        covered = (min(until, self.now) - since).total_seconds() / 60
+        totals[NO_TICKS] += max(0.0, covered - sum(totals.values()))
+        return {k: round(v, 1) for k, v in totals.items()}
+
+    def figures(self, since, until):
+        """Every figure for [since, until)."""
+        hours = (until - since).total_seconds() / 3600
+        lo = bisect.bisect_left(self.merge_times, since)
+        hi = bisect.bisect_left(self.merge_times, until)
+        merges = self.merges[lo:hi]
+        n = len(merges)
+        runs = self.runs[bisect.bisect_left(self.run_times, since):
+                         bisect.bisect_left(self.run_times, until)]
+        ticks = self.records[bisect.bisect_left(self.tick_times, since):
+                             bisect.bisect_left(self.tick_times, until)]
+        out = {"since": stamp(since), "until": stamp(until),
+               "hours": round(hours, 2), "merges": n,
+               "merges_per_hour": ratio(n, hours, 1),
+               "states": self.state_minutes(since, until)}
+        out["arrivals"] = sum(1 for t in self.arrived.values()
+                              if since <= t < until)
+        out["arrivals_per_hour"] = ratio(out["arrivals"], hours, 1)
+        # designs/0047: approvals an hour, the supply of work, by the
+        # first tick that listed each pull request.
+        out["approvals"] = sum(1 for t in self.first_approved.values()
+                               if since <= t < until)
+        out["approvals_per_hour"] = ratio(out["approvals"], hours, 1)
+        out["runs_per_hour"] = ratio(len(runs), hours, 1)
+        out["eligible_mean"] = ratio(sum(len(r.get("queue") or [])
+                                         for r in ticks), len(ticks), 1)
+        out["held_mean"] = ratio(sum(len(r.get("held") or {})
+                                     for r in ticks), len(ticks), 1)
+        out.update(self._efficiency(merges, runs, since, until))
+        out.update(self._rework(merges, runs, since, until))
+        out["approval_to_merge"] = self._latency(merges)
+        out.update(self._capacity(runs, hours))
+        out["cpu"] = self.cpu_demand(since, until)
+        out["busy"] = self._busy(since, until)
+        out.update(self._policy(ticks, hours))
+        out["hand_backs_per_hour"] = ratio(out["hand_backs"]["told"], hours,
+                                           1)
+        return out
+
+    def _efficiency(self, merges, runs, since, until):
+        per_pr, heads, batches = [], [], []
+        for m in merges:
+            h = bisect.bisect_right(self.head_runs.get(m["pr"], []), m["t"])
+            b = bisect.bisect_right(self.batch_runs.get(m["pr"], []),
+                                    m["t"])
+            per_pr.append(h + b)
+            heads.append(h)
+            batches.append(b)
+        n = len(merges)
+        kinds = collections.Counter(r["kind"] for r in runs)
+        slots = collections.Counter(m["basis"] for m in merges)
+        sizes = list(slots.values())
+        tops = {"green": 0, "all": 0, "part": 0, "none": 0}
+        members_total = 0
+        for run in runs:
+            if run["kind"] != "ahead" or not run["end"] or \
+                    run["end"]["res"] != "green":
+                continue
+            got = set(self.merged_on.get(("ahead", run["pr"],
+                                          run["sha"][:10]), ()))
+            members = run["members"]
+            tops["green"] += 1
+            members_total += len(members)
+            on = len(got & set(members))
+            tops["all" if on == len(members) else "part" if on
+                 else "none"] += 1
+        return {
+            "runs_per_merged_pr": dict(spread(per_pr), mean=ratio(
+                sum(per_pr), n), heads_mean=ratio(sum(heads), n),
+                batches_mean=ratio(sum(batches), n)),
+            "runs": dict(kinds), "runs_total": len(runs),
+            "runs_per_merge": ratio(len(runs), n),
+            "merge_slots": {
+                "slots": len(sizes), "prs_per_slot": ratio(n, len(sizes)),
+                "sizes": {"1": sum(1 for s in sizes if s == 1),
+                          "2-3": sum(1 for s in sizes if 2 <= s <= 3),
+                          "4+": sum(1 for s in sizes if s >= 4)},
+                "unknown": sum(1 for b in slots if b[0] == "unknown")},
+            "green_batch_tops": tops,
+            # designs/0047: pull requests per green batch top or train.
+            "prs_per_green_top": ratio(members_total, tops["green"])}
+
+    def _rework(self, merges, runs, since, until):
+        n = len(merges)
+        told = [h for h in self.hand_backs if since <= h["t"] < until]
+        first = collections.Counter(h["cause"] for h in told
+                                    if not h["repeat"])
+        again = collections.Counter(h["cause"] for h in told if h["repeat"])
+        reds, tops = collections.Counter(), collections.Counter()
+        for run in runs:
+            end = run["end"]
+            if not end or end["res"] not in ("green", "red"):
+                continue
+            if run["kind"] in ("head", LANE):
+                reds["green" if end["res"] == "green" else
+                     "red(merge)" if end["steps"] == "merge" else "red"] += 1
+            elif run["kind"] == "ahead":
+                tops[end["res"]] += 1
+        return {"hand_backs": {
+            "told": len(told), "per_merge": ratio(len(told), n),
+            "new": dict(first), "repeats": dict(again),
+            "repeats_total": sum(again.values()),
+            "per_merge_by_cause": {c: ratio(v, n) for c, v in (
+                first + again).most_common()}},
+            "head_checks": dict(reds), "batch_checks": dict(tops)}
+
+    def _latency(self, merges):
+        local, remote = [], []
+        for m in merges:
+            seen = self.first_approved.get(m["pr"])
+            if seen is not None:
+                local.append((m["t"] - seen).total_seconds() / 60)
+            got = self.approvals.get(str(m["pr"]))
+            if got:
+                remote.append((m["t"] - parse_time(got)).total_seconds()
+                              / 60)
+        out = {"local_minutes": {k: (round(v) if isinstance(v, float)
+                                     else v)
+                                 for k, v in spread(local).items()}}
+        if self.approvals:
+            out["github_minutes"] = {k: (round(v) if isinstance(v, float)
+                                         else v)
+                                     for k, v in spread(remote).items()}
+        return out
+
+    def cpu_demand(self, since, until):
+        """The build check's CPU demand over [since, until): the CPU the
+        runs started in it took, over its length, as CPUs busy on
+        average (`cpus`), against the host's logical CPUs and physical
+        cores; and the median CPU-seconds of a pull request's head run
+        (`head_cpu_median`). A run counts where it started."""
+        got = self.cpu_runs[bisect.bisect_left(self.cpu_times, since):
+                            bisect.bisect_left(self.cpu_times, until)]
+        seconds = (min(until, self.now) - since).total_seconds()
+        heads = sorted(c for _, c, kind in got if kind == "head")
+        return {"runs": len(got),
+                "cpus": round(sum(c for _, c, _ in got) / seconds, 1)
+                if seconds > 0 else None,
+                "host_cpus": self.host_cpus, "host_cores": self.host_cores,
+                "head_runs": len(heads),
+                "head_cpu_median": round(statistics.median(heads))
+                if heads else None}
+
+    def cpu_days(self, days=HISTORY_DAYS):
+        """cpu_demand() for each of the last `days` UTC days, oldest
+        first, the last running to now."""
+        today = self.now.replace(hour=0, minute=0, second=0, microsecond=0)
+        return [dict(self.cpu_demand(a, min(a + DAY, self.now)),
+                     day=stamp(a)[:10])
+                for a in (today - k * DAY for k in range(days - 1, -1, -1))]
+
+    def _capacity(self, runs, hours):
+        by = collections.Counter()
+        for run in runs:
+            by[category(run)] += run["dur"] / 3600
+        waited = [r["end"]["waited"] for r in runs
+                  if r["kind"] in ("head", LANE) and r["end"]
+                  and r["end"]["waited"] is not None]
+        ran = [r["end"]["ran"] for r in runs if built(r)]
+        return {"slot_hours": {k: round(v, 1) for k, v in by.most_common()},
+                "slot_hours_used": round(sum(by.values()), 1),
+                "slot_hours_available": round(
+                    (self.slots + self.quick_slots
+                     + sum(self.helper_slots.values())) * hours, 1),
+                "slots": self.slots, "quick_slots": self.quick_slots,
+                "helper_slots": self.helper_slots,
+                "head_wait_seconds": spread(waited),
+                "run_seconds": dict(spread(ran), mean=mean(ran)),
+                "run_seconds_by_kind": run_times(runs)}
+
+    def _busy(self, since, until):
+        """{name: {busy, listed hours, reviewer}}: the share of the time
+        an agent was listed (not gone) that she was `busy`: `idle`,
+        `shell` (her turn over, a background task running; designs/0017)
+        and anything else count as not busy."""
+        out = {}
+        for name, spans in self.presence_spans.items():
+            busy = listed = 0.0
+            for a, b, status in spans:
+                lo, hi = max(a, since), min(b, until)
+                if hi <= lo or status == "gone":
+                    continue
+                seconds = (hi - lo).total_seconds()
+                listed += seconds
+                if status == "busy":
+                    busy += seconds
+            if listed:
+                out[name] = {"busy": round(busy / listed, 3),
+                             "listed_hours": round(listed / 3600, 1),
+                             "reviewer": name in self.reviewers}
+        return dict(sorted(out.items(), key=lambda kv: (
+            not kv[1]["reviewer"], -kv[1]["busy"], kv[0])))
+
+    def _policy(self, ticks, hours):
+        held = sum(1 for r in ticks if r.get("right_of_way"))
+        recuts = sum(1 for t in self.recut_times
+                     if ticks and ticks[0]["_t"] <= t <= ticks[-1]["_t"])
+        # designs/0047: what cut a started batch or a train again, by
+        # the Merger's train events ("other" when it names none), and,
+        # in a dry run, the trains' own changes and the batch re-cuts
+        # trains would not have made.
+        causes, dry = collections.Counter(), collections.Counter()
+        for r in ticks:
+            said = [c for c in r.get("train_events") or ()
+                    if c not in ("cut", "kept")]
+            if r.get("trains_dry"):
+                dry.update(said)
+                said = []
+            if r.get("recut"):
+                causes.update(said or ["other"])
+        return {"recuts_by_cause": dict(causes.most_common()),
+                "dry_train_changes": dict(dry.most_common()),
+                "recuts_avoided": sum(1 for r in ticks
+                                      if r.get("recut_avoided")),
+                "right_of_way_share": ratio(held, len(ticks), 3),
+                "overdue_mean": ratio(sum(len(r.get("overdue") or {})
+                                          for r in ticks), len(ticks), 1),
+                "recuts": recuts, "recuts_per_hour": ratio(recuts, hours, 1)}
+
+    # ------------------------------------------------------ now
+
+    def snapshot(self):
+        """Where the pull requests wait at the last tick, and who holds
+        right of way."""
+        if not self.records:
+            return {}
+        last = self.records[-1]
+        batch = list(last.get("batch") or [])
+        later = [pr for part in last.get("later") or [] for pr in part]
+        back = sorted({d.get("pr") for d in last.get("decisions") or []
+                       if d.get("action") in ("HAND-BACK", "SKIP")})
+        queued = [pr for pr in last.get("queue") or []
+                  if pr not in batch and pr not in later and pr not in back]
+        held = collections.defaultdict(list)
+        for pr, reason in sorted((last.get("held") or {}).items(),
+                                 key=lambda kv: int(kv[0])):
+            held[hold_kind(reason)].append(int(pr))
+        # How long each hold now has stood, by kind (designs/0058: is a
+        # specialist the slow step?), in minutes, as its median.
+        stood = collections.defaultdict(list)
+        for kind, numbers in held.items():
+            for number in numbers:
+                since = last["_t"]
+                for record in reversed(self.records):
+                    reason = (record.get("held") or {}).get(str(number))
+                    if reason is None or hold_kind(reason) != kind:
+                        break
+                    since = record["_t"]
+                stood[kind].append(
+                    (last["_t"] - since).total_seconds() / 60)
+        row = last.get("right_of_way") or {}
+        since = None
+        if row.get("pr") is not None:
+            for record in reversed(self.records):
+                if (record.get("right_of_way") or {}).get("pr") != row["pr"]:
+                    break
+                since = record["_t"]
+        reasons = {}
+        for pr in back:
+            said = self.handed_back.get(str(pr))
+            if isinstance(said, dict):
+                reasons[pr] = stats.cause_of(said.get("reason") or "")
+        return {"at": stamp(last["_t"]), "state": last["_state"],
+                "batch": batch, "later": later, "queued": queued,
+                "handed_back": back, "handed_back_causes": reasons,
+                "held": dict(held),
+                "held_minutes": {k: round(statistics.median(v))
+                                 for k, v in stood.items()},
+                "right_of_way": {"pr": row.get("pr"),
+                                 "since": stamp(since) if since else None},
+                "overdue": len(last.get("overdue") or {}),
+                "searching": last["_state"] == SEARCH}
+
+    def stacks(self):
+        """The stacks waiting at the last tick, largest first: each a
+        tree from the Merger's `stacked on #N` holds, rooted at the
+        pull request at the bottom (based on the default branch), with
+        where that root waits now."""
+        if not self.records:
+            return []
+        last = self.records[-1]
+        held = {int(k): str(v) for k, v in (last.get("held") or {}).items()}
+        below, state = {}, {}
+        for pr, reason in held.items():
+            got = STACKED_RE.search(reason)
+            if got:
+                below[pr] = int(got.group(1))
+        # The Merger's stacks read from commits (designs/0025, amendment
+        # of 2026-11-11), where it wrote them: every layer, held or not,
+        # with whether it is behind its base and what conflicts.
+        for key, node in (last.get("stack_graph") or {}).items():
+            try:
+                pr, base = int(key), int(node["base"])
+            except (TypeError, KeyError, ValueError):
+                continue
+            below[pr] = base
+            if node.get("conflicts"):
+                state[pr] = ("conflict", "conflicts with #%d in %s" % (
+                    base, ", ".join(node["conflicts"])))
+            elif node.get("behind"):
+                state[pr] = ("behind", "behind #%d, merges cleanly" % base)
+        above = collections.defaultdict(list)
+        for pr, base in below.items():
+            above[base].append(pr)
+
+        def tree(pr, seen):
+            seen = seen | {pr}
+            kids = [tree(k, seen) for k in sorted(above.get(pr, ()))
+                    if k not in seen]
+            node = {"pr": pr, "layers": kids,
+                    "count": sum(1 + k["count"] for k in kids),
+                    "depth": max((1 + k["depth"] for k in kids), default=0)}
+            if pr in state:
+                node["state"], node["note"] = state[pr]
+            return node
+        snap = self.snapshot()
+        cut = self.trains()
+        trains = {pr: t["train"] for t in cut for pr in t["prs"]}
+
+        def mark(node):
+            node["status"], node["why"] = self.status(node["pr"], cut, snap)
+            for k in node["layers"]:
+                mark(k)
+        roots = []
+        for root in {pr for pr in above if pr not in below} | {
+                base for base in below.values() if base not in below}:
+            t = tree(root, frozenset())
+            if trains.get(root) is not None:
+                where = "in train %d" % trains[root]
+            elif root in trains:
+                where = "predicted, not yet in a train"
+            elif root in held:
+                where = "held: %s" % held[root]
+            elif root in snap.get("handed_back", ()):
+                where = "back with the author"
+            elif root in (last.get("queue") or ()):
+                where = "in the queue"
+            elif self.check_place(root) is not None:
+                where = "not approved yet; its own check: %s" \
+                    % self.check_place(root)
+            else:
+                where = "not a candidate (not approved, its own check " \
+                        "not green, or not open)"
+            t["root_where"] = where
+            mark(t)
+            roots.append(t)
+        roots.sort(key=lambda t: (-t["count"], t["pr"]))
+        return roots
+
+    def singles(self):
+        """The candidates at the last tick that are in no stack (neither
+        a base nor a layer): the queue's and the held ones, in queue
+        order then by number, each with its status dot."""
+        if not self.records:
+            return []
+        last = self.records[-1]
+        held = {int(k): str(v) for k, v in (last.get("held") or {}).items()}
+        stacked = set()
+        for pr, reason in held.items():
+            got = STACKED_RE.search(reason)
+            if got:
+                stacked |= {pr, int(got.group(1))}
+        order = []
+        for pr in list(last.get("queue") or ()) + sorted(held):
+            if isinstance(pr, int) and pr not in stacked and pr not in order:
+                order.append(pr)
+        snap, cut = self.snapshot(), self.trains()
+        out = []
+        for pr in order:
+            status, why = self.status(pr, cut, snap)
+            out.append({"pr": pr, "status": status, "why": why})
+        return out
+
+    def trains(self):
+        """The trains in ahead.json now, the first being merged or
+        tested: each with its carriages, its top (the commit tested for
+        it), whether its top's run is waiting, testing or done, whether
+        it was cut for urgent pull requests, and whether it is the
+        spare train (designs/0070: the last of ahead.json's `later`
+        batches, marked `"spare": true`; it is the last train)."""
+        entries = []
+        for e in self.ahead.get("entries") or ():
+            try:
+                entries.append(dict(e, pr=int(e["pr"])))
+            except (TypeError, KeyError, ValueError):
+                continue
+        if not entries:
+            return []
+        urgent = set(self.ahead.get("urgent_cut") or ())
+        said = str((self.ahead.get("batch") or {}).get("said") or "")
+        groups = collections.OrderedDict()
+        if all("train" in e for e in entries):
+            for e in entries:
+                groups.setdefault(e["train"], []).append(e)
+        else:
+            # Without trains, the batch and the later batches, by size;
+            # the rest are predicted but not yet cut into one.
+            sizes = [(self.ahead.get("batch") or {}).get("size")] + [
+                (part or {}).get("size")
+                for part in self.ahead.get("later") or ()]
+            at = 0
+            for n, size in enumerate(sizes):
+                if not isinstance(size, int) or size < 1:
+                    break
+                if entries[at:at + size]:
+                    groups[n] = entries[at:at + size]
+                at += size
+            if entries[at:]:
+                groups[None] = entries[at:]
+        later = self.ahead.get("later") or ()
+        spare = None
+        if later and isinstance(later[-1], dict) \
+                and later[-1].get("spare") is True:
+            spare = next((k for k in reversed(groups) if k is not None),
+                         None)
+        out = []
+        below = {}
+        if self.records:
+            for pr, reason in (self.records[-1].get("held") or {}).items():
+                got = STACKED_RE.search(str(reason))
+                if got and str(pr).isdigit():
+                    below[int(pr)] = int(got.group(1))
+        for n, (train, cars) in enumerate(groups.items()):
+            if train is None:
+                out.append({"train": None, "prs": [e["pr"] for e in cars],
+                            "carriages": [[e["pr"]] for e in cars],
+                            "top": None, "state": "predicted, not yet in "
+                            "a train", "since": None, "urgent": False})
+                continue
+            top = str(cars[-1].get("sha") or "")
+            run = None
+            for r in reversed(self.runs):
+                if r["kind"] == "ahead" and top and r["sha"] and \
+                        top.startswith(r["sha"][:10]):
+                    run = r
+                    break
+            if n == 0 and "green" in said:
+                state = "green, merging"
+            elif run is None:
+                # The spare's top takes only a slot nothing else wants.
+                state = "waiting for a free slot" if train == spare \
+                    and train is not None else "waiting for a slot"
+            elif run["end"] is None:
+                state = "testing"
+            else:
+                state = run["end"]["res"]
+            out.append({
+                # Counted from 1, as the Merger's log counts them
+                # (TRAIN-CUT 1, 2, ...); entries count from 0.
+                "train": train + 1 if isinstance(train, int) else train,
+                "prs": [e["pr"] for e in cars],
+                "carriages": carriages_of(cars, below),
+                "top": top[:10], "state": state,
+                "since": stamp(run["t"]) if run else None,
+                "urgent": bool(urgent & {e["pr"] for e in cars}),
+                "spare": train == spare and train is not None,
+                # designs/0055: each member's quick check on its own
+                # head; the train's state is its full check.
+                "quick": {e["pr"]: self.context(e["pr"], e.get("head"),
+                                                "quick")
+                          for e in cars} if self.tiered else None})
+        return out
+
+    def context(self, pr, head, tier):
+        """designs/0055: what the build check's run of `tier` ("quick"
+        or "full") last said of pull request `pr`'s head `head`: green,
+        red, matched (posted from an earlier run's verdict) or stopped;
+        None when no run of that tier has ended on it."""
+        if not head:
+            return None
+        got = [e for e in self.ends.get(("head", pr, str(head)[:10])) or ()
+               if e.get("tier") == tier]
+        return got[-1]["res"] if got else None
+
+    # ------------------------------------------------- status, priority
+
+    def own_check(self, pr):
+        """What the build check last said of `pr`'s own head: "running",
+        a run's result ("green", "red", "red(merge)", "stopped"), or None
+        when it has run nothing for it. A green it posted without a
+        run (MATCHED, COVERED) counts. The head is the last one it ran,
+        which may since have been pushed over."""
+        said = []
+        for run in self.runs:
+            if run["pr"] == pr and run["kind"] in ("head", LANE):
+                said.append((run["end"]["t"], run["end"]["res"])
+                            if run["end"] else (run["t"], "running"))
+        for (number, _), greens in self.events.items():
+            if number == pr:
+                said.extend((at, "green") for at, _ in greens)
+        return max(said, key=lambda s: s[0])[1] if said else None
+
+    def _fixes(self):
+        """(nightly, main_red): the open pull requests that fix a red
+        nightly (forge-nightly's file, while fresh and its issue is
+        open) and a red default branch (the build check's state.json,
+        while its issue is open), as the Merger reads them."""
+        got = load_json(os.path.join(self.state_dir, "nightly",
+                                     nightly.NIGHTLY_FILE), {})
+        night = set()
+        try:
+            fresh = self.now - nightly.parse_time(got["at"]) <= nightly.FRESH
+        except (KeyError, TypeError, ValueError, AttributeError):
+            fresh = False
+        if fresh and got.get("issue_open") and isinstance(
+                got.get("fixes"), list):
+            night = {n for n in got["fixes"] if isinstance(n, int)
+                     and not isinstance(n, bool)}
+        red = (load_json(os.path.join(self.state_dir, "pr-check",
+                                      "state.json"), {}) or {}).get(
+            "main_red")
+        main = set()
+        if isinstance(red, dict) and red.get("issue") and isinstance(
+                red.get("fixes"), list):
+            main = {n for n in red["fixes"] if isinstance(n, int)
+                    and not isinstance(n, bool)}
+        return night, main
+
+    def priorities(self):
+        """{str(pr): {"level", "why"}} for the pull requests the Merger
+        puts ahead of the rest: `urgent` for those carrying
+        labels.urgent, `elevated` for the others it treats as urgent
+        (a red nightly's or default branch's fix) and for the one with
+        right of way. Normal ones are left out.
+
+        The labels come from GitHub with --github; otherwise from the
+        Merger's last record (`urgent`, `elevated`) when it has them;
+        otherwise they are inferred: ahead.json's `urgent_cut` lists every queued pull
+        request the Merger found urgent, so one there that fixes
+        nothing red carries the label."""
+        night, main = self._fixes()
+        labelled = self.labelled
+        last = self.records[-1] if self.records else {}
+        if labelled is None and isinstance(last.get("urgent"), list):
+            # forge-merger records each tick's labelled and elevated pull
+            # requests, held ones and layers too: its view is the one.
+            labelled = {n for n in last["urgent"] if isinstance(n, int)}
+        raised = ({n for n in last["elevated"] if isinstance(n, int)}
+                  if isinstance(last.get("elevated"), list) else set())
+        inferred = labelled is None
+        if inferred:
+            labelled = {n for n in self.ahead.get("urgent_cut") or ()
+                        if isinstance(n, int)} - night - main
+        out = {}
+
+        def put(pr, level, why):
+            out.setdefault(str(pr), {"level": level, "why": why})
+        for pr in sorted(labelled):
+            put(pr, URGENT, "urgent: carries the urgent label%s" % (
+                " (the Merger cut a train for it and it fixes nothing "
+                "red)" if inferred else ""))
+        for pr in sorted(main):
+            put(pr, ELEVATED, "elevated: fixes the red default branch")
+        for pr in sorted(night):
+            put(pr, ELEVATED, "elevated: fixes the red nightly")
+        for pr in sorted(raised - main - night):
+            put(pr, ELEVATED, "elevated: the Merger treats it as urgent")
+        row = ((self.records[-1].get("right_of_way") or {})
+               if self.records else {}).get("pr")
+        if isinstance(row, int):
+            put(row, ELEVATED, "elevated: has right of way")
+        return out
+
+    def handed_back_at(self, pr):
+        """(when, why) of the Merger's hand-back of `pr` at the head
+        its last decision names, or None: a hand-back at an earlier
+        tick, which a later record's queue doesn't undo, holds until a
+        new head (2026-11-12: #10608, handed back at 16:06, showed green
+        an hour later)."""
+        if self._backs is None:
+            backs, heads = {}, {}
+            for r in self.records:
+                for d in r.get("decisions") or ():
+                    n, head = d.get("pr"), d.get("head")
+                    if not isinstance(n, int) or not head:
+                        continue
+                    heads[n] = head
+                    if d.get("action") == "HAND-BACK" and d.get(
+                            "result") in ("done", "already said"):
+                        backs[n] = (head, stamp(r["_t"]),
+                                    str(d.get("reason") or "no reason "
+                                        "given"))
+            self._backs = {n: b[1:] for n, b in backs.items()
+                           if heads.get(n) == b[0]}
+        return self._backs.get(pr)
+
+    def check_place(self, pr):
+        """Where `pr`'s head is in the build check's queue (check_queue):
+        "running", "Nth of M waiting", "held: why", or None."""
+        q = self.queue or {}
+        if any(i["pr"] == pr for i in q.get("running") or ()):
+            return "running"
+        waiting = q.get("queue") or []
+        for n, i in enumerate(waiting, 1):
+            if i["pr"] == pr:
+                return "%s of %d waiting" % (ordinal(n), len(waiting))
+        for i in q.get("held") or ():
+            if i["pr"] == pr:
+                return "held: %s" % i["held"]
+        return None
+
+    def status(self, pr, trains=None, snap=None):
+        """(colour, why) for `pr` at the last tick, for a stack's status
+        dot: green, it can merge (eligible, or a layer whose own check
+        is green, waiting only for the one below; or a member of a
+        green train); orange, testing is underway (its own check, or
+        the train it is in, is running or waiting for a slot, or its
+        hold waits on a check); red, it cannot merge as it is (any
+        other hold, handed back, red, or not a candidate). The
+        Merger's last record decides first, then the build check."""
+        if not self.records:
+            return RED, "no Merger record"
+        last = self.records[-1]
+        trains = self.trains() if trains is None else trains
+        snap = self.snapshot() if snap is None else snap
+        held = {int(k): str(v) for k, v in (last.get("held") or {}).items()}
+        queue = set(last.get("queue") or ())
+        for t in trains:
+            if pr not in t["prs"] or t["train"] is None:
+                continue
+            state = t["state"]
+            if state.startswith("green"):
+                return GREEN, "in train %d, green: merging" % t["train"]
+            if state == "red":
+                return RED, "in train %d, whose top is red" % t["train"]
+            return ORANGE, "in train %d: %s" % (t["train"], state)
+        if pr in snap.get("handed_back", ()):
+            return RED, "handed back to its author"
+        back = self.handed_back_at(pr)
+        if back:
+            return RED, "handed back at %s: %s" % back
+        gone = {int(g.group(1)) for g in (MERGED_BELOW_RE.search(r)
+                                          for r in held.values()) if g}
+        if pr not in held and pr not in queue and (pr in gone or any(
+                m["pr"] == pr for m in self.merges)):
+            return GREEN, "merged"
+        own = self.own_check(pr)
+        if pr in held:
+            reason = held[pr]
+            got = STACKED_ONLY_RE.match(reason)
+            if got:
+                below = "waits for #%s below it" % got.group(1)
+                if own == "green":
+                    return GREEN, "approved, its own check green; %s" % below
+                if own in (None, "running", "stopped"):
+                    return ORANGE, "approved, its own check %s; %s" % (
+                        "not run yet" if own is None else own, below)
+                return RED, "its own check is %s; %s" % (own, below)
+            if any(w in reason for w in UNDERWAY):
+                return ORANGE, "held: %s" % reason
+            return RED, "held: %s" % reason
+        if pr in queue:
+            if own == "running":
+                return ORANGE, "eligible, its own check running"
+            return GREEN, "eligible: in the Merger's queue"
+        place = self.check_place(pr)
+        if place is not None:
+            return ORANGE, ("not approved yet: its own check is %s in the "
+                            "build check's queue" % place
+                            if place != "running" else
+                            "not approved yet: its own check is running")
+        return RED, ("not a candidate (not approved, its own check not "
+                     "green, or not open)")
+
+    # ------------------------------------------------- recent trains
+
+    def recent_trains(self, limit=RECENT_TRAINS):
+        """The last `limit` trains the Merger cut, newest first, and
+        what became of each and of each member, from merger.jsonl alone
+        (and the build check's runs of their tops).
+
+        A record's `trains` (live, not `trains_dry`) lists each train's
+        pull requests. A train there that is a subset of what is left of
+        one before goes on as that train; any other was cut that tick,
+        and so was every train when `train_events` says the default
+        branch moved. A member leaves its train by a MERGE (`train`:
+        true is the train's own merge), a hand-back (`suspect`: true is
+        the culprit a red train's search found red on its own), by
+        boarding a train cut later (re-cut), or by going missing from
+        the trains (left: the record's `told_left` says why, as the
+        Merger's TRAIN-LEFT did, else its hold, else a push, a lost
+        approval or a close). A record without `trains` (a search going
+        on, say) only settles members by its decisions. When each
+        member went is kept (`gone`), so the train's story counts only
+        the runs of its own predictions."""
+        cut, active = [], []
+        # A record's `trains` are as cut before its own merges: a member
+        # merged is never a train again (#10777 on 2026-11-12 showed as
+        # cut a second time, the tick it merged).
+        merged = set()
+
+        def settle(t, pr, outcome, why, at):
+            if pr in t["current"]:
+                t["current"].remove(pr)
+            t["out"][str(pr)] = {"outcome": outcome, "why": why,
+                                 "at": stamp(at)}
+            t["gone"][pr] = at
+            t["last"] = at
+
+        for r in self.records:
+            at = r["_t"]
+            held = {str(k): str(v) for k, v in (r.get("held") or {}).items()}
+            # agent-forge #706: why each that left a train this tick
+            # left it (the Merger's TRAIN-LEFT), when it was told.
+            told = {i.get("pr"): str(i.get("why")) for i in
+                    r.get("told_left") or () if isinstance(i, dict)
+                    and i.get("why")}
+            for d in r.get("decisions") or ():
+                pr = d.get("pr")
+                if d.get("action") == "MERGE" \
+                        and d.get("result", "done") == "done":
+                    merged.add(pr)
+                owner = next((t for t in active if pr in t["current"]), None)
+                if owner is None:
+                    continue
+                action = d.get("action")
+                if action == "MERGE" and d.get("result", "done") == "done":
+                    settle(owner, pr, "merged", "merged in the train's own "
+                           "merge" if d.get("train") else "merged on its own",
+                           at)
+                elif action == "HAND-BACK" and d.get("suspect"):
+                    settle(owner, pr, "culprit", "red on its own, found by "
+                           "the red train's search; handed back", at)
+                elif action == "HAND-BACK" and d.get("result") in (
+                        "done", "already said"):
+                    settle(owner, pr, "left", "handed back: %s" % (
+                        d.get("reason") or "no reason given"), at)
+            for t in [t for t in active if not t["current"]]:
+                active.remove(t)
+                t["end"] = t["last"]
+            if r.get("trains_dry") or "trains" not in r:
+                continue
+            events = [str(e) for e in r.get("train_events") or ()]
+            lists = [[n for n in part if isinstance(n, int)
+                      and n not in merged]
+                     for part in r.get("trains") or () if part]
+            lists = [part for part in lists if part]
+            fresh, going = [], {}
+            for part in lists:
+                t = None
+                if "main moved" not in events:
+                    t = next((a for a in active if id(a) not in going
+                              and set(part) <= set(a["current"])), None)
+                if t is None:
+                    below = {}
+                    for pr, reason in held.items():
+                        got = STACKED_RE.search(reason)
+                        if got and pr.isdigit():
+                            below[int(pr)] = int(got.group(1))
+                    t = {"cut_t": at, "prs": list(part),
+                         "carriages": carriages_of(
+                             [{"pr": n} for n in part], below),
+                         "current": list(part), "out": {}, "gone": {},
+                         "end": None,
+                         "last": at, "events": events}
+                    fresh.append(t)
+                going[id(t)] = part
+            on_new = {pr: t for t in fresh for pr in t["prs"]}
+            why_recut = "; ".join(RECUT_SAYS.get(e, e) for e in events
+                                  if e not in ("cut", "kept")) or \
+                "cut again"
+            for t in list(active):
+                keep = going.get(id(t), ())
+                for pr in [p for p in t["current"] if p not in keep]:
+                    if pr in on_new:
+                        settle(t, pr, "recut", "re-cut into the train cut "
+                               "at %s (%s)" % (stamp(at), why_recut), at)
+                    else:
+                        settle(t, pr, "left", "left the trains: %s" % (
+                            told.get(pr) or held.get(str(pr)) or "a push, "
+                            "a lost approval or a close took it out of "
+                            "the queue"), at)
+                if not t["current"]:
+                    active.remove(t)
+                    t["end"] = at
+                    t["ended_by"] = why_recut
+            active.extend(fresh)
+            cut.extend(fresh)
+        out = []
+        for t in cut[-limit:][::-1] if limit > 0 else ():
+            out.append(self._train_story(t))
+        return out
+
+    def _train_story(self, t):
+        """One train of `recent_trains`, as the page shows it.
+
+        Its tops are the runs of its own predictions: a member's runs
+        started while it was in the train. One that has left it, or
+        boarded a later train, is tested for another tree from then on,
+        and that tree's red is not this train's. The train is red only
+        on a red verdict on a tree it still predicted (agent-forge
+        #706): a top's run during which a member left the train (or was
+        re-cut) is `spent`, the members that went listed: its tree held
+        them and is predicted no more, so whatever the run says judges
+        nothing here (stopped, as stop_spent stops it, or red, as a run
+        kept for a left top can go). A red given before a member left
+        is still the train's. A member that left is shown as left, with
+        why, never as a red test."""
+        end = t["end"]
+        until = end or self.now
+        gone = t.get("gone") or {}
+        runs = [r for r in self.runs if r["kind"] == "ahead"
+                and r["pr"] in t["prs"]
+                and t["cut_t"] <= r["t"] <= gone.get(r["pr"], until)]
+        tops = []
+        for r in runs:
+            top = {"pr": r["pr"], "sha": r["sha"][:10],
+                   "res": r["end"]["res"] if r["end"] else "running",
+                   "ran": r["end"]["ran"] if r["end"] else None,
+                   "at": stamp(r["t"])}
+            # The members that left while it ran: its tree held them.
+            spent = sorted(int(k) for k, m in t["out"].items()
+                           if m["outcome"] in ("left", "recut")
+                           and r["t"] < gone[int(k)] and (
+                               r["end"] is None
+                               or r["end"]["t"] > gone[int(k)]))
+            if spent:
+                top["spent"] = spent
+            tops.append(top)
+        red = any(x["res"].startswith("red") and not x.get("spent")
+                  for x in tops)
+        searched = any(r.get("_state") == SEARCH for r in self.records
+                       if t["cut_t"] <= r["_t"] <= until)
+        members = {}
+        for pr in t["prs"]:
+            members[str(pr)] = t["out"].get(str(pr)) or {
+                "outcome": "waiting", "why": "still in this train",
+                "at": None}
+        kinds = collections.Counter(m["outcome"] for m in members.values())
+        merged = kinds["merged"]
+        culprits = sorted(int(k) for k, m in members.items()
+                          if m["outcome"] == "culprit")
+        if end is None:
+            outcome = "running"
+            why = "still on its way"
+        elif merged == len(t["prs"]):
+            outcome = "merged"
+            why = "all %d merged%s" % (merged, " in one train merge" if all(
+                "own merge" in m["why"] for m in members.values()) else "")
+        elif merged:
+            outcome = "partly merged"
+            why = "%d of %d merged" % (merged, len(t["prs"]))
+        elif red or culprits:
+            outcome = "red"
+            why = "its top went red"
+        else:
+            outcome = "re-cut"
+            why = "every member left" if kinds["left"] == len(
+                t["prs"]) else t.get("ended_by") or "cut again"
+        if outcome != "running" and (red or culprits):
+            why += "; red%s%s" % (
+                ", searched" if searched else "",
+                "; culprit %s" % ", ".join("#%d" % n for n in culprits)
+                if culprits else "")
+        if outcome in ("merged", "partly merged", "running") and \
+                kinds["recut"]:
+            why += "; %d re-cut into a later train" % kinds["recut"]
+        if kinds["left"] and outcome != "re-cut":
+            why += "; %d left" % kinds["left"]
+        return {"cut": stamp(t["cut_t"]), "end": stamp(end) if end else None,
+                "minutes": int((until - t["cut_t"]).total_seconds() // 60),
+                "prs": t["prs"], "carriages": t["carriages"],
+                "outcome": outcome, "why": why, "members": members,
+                "tops": tops, "searched": searched}
+
+    def hourly(self, hours=24):
+        """The last `hours` clock hours, oldest first: each hour's
+        states, merges and arrivals."""
+        top = self.now.replace(minute=0, second=0, microsecond=0)
+        rows = []
+        for k in range(hours - 1, -1, -1):
+            a = top - k * HOUR
+            b = min(a + HOUR, self.now)
+            lo = bisect.bisect_left(self.merge_times, a)
+            rows.append({"hour": stamp(a), "states": self.state_minutes(a, b),
+                         "merges": bisect.bisect_left(self.merge_times, b)
+                         - lo,
+                         "arrivals": sum(1 for t in self.arrived.values()
+                                         if a <= t < b)})
+        return rows
+
+    def graph_hours(self, hours=24):
+        """The last `hours` whole clock hours, oldest first, with what
+        the page graphs (graph_row), then the hour under way, to now,
+        with `partial` and its `until`. An hour with no Merger record
+        is a gap: it has only its `hour`, and `records` false."""
+        top = self.now.replace(minute=0, second=0, microsecond=0)
+        rows = []
+        for k in range(hours, -1, -1):
+            a = top - k * HOUR
+            b = min(a + HOUR, self.now)
+            if b <= a:
+                continue
+            ticks = (bisect.bisect_left(self.tick_times, b)
+                     - bisect.bisect_left(self.tick_times, a))
+            row = {"hour": stamp(a), "records": bool(ticks)}
+            if k == 0:
+                row.update(partial=True, until=stamp(b))
+            if ticks:
+                row.update(graph_row(self.figures(a, b)))
+            rows.append(row)
+        return rows
+
+    def build_times(self, days=HISTORY_DAYS, size=BUCKET_HOURS):
+        """The build check's run times over the last `days`, in buckets
+        of `size` hours from midnight UTC, oldest first: each bucket's
+        run_times(). The last bucket runs to now and is `partial`."""
+        step = size * HOUR
+        top = self.now.replace(hour=self.now.hour - self.now.hour % size,
+                               minute=0, second=0, microsecond=0)
+        rows = []
+        for k in range(days * 24 // size - 1, -1, -1):
+            a = top - k * step
+            b = min(a + step, self.now)
+            runs = self.runs[bisect.bisect_left(self.run_times, a):
+                             bisect.bisect_left(self.run_times, b)]
+            rows.append(dict({"since": stamp(a), "until": stamp(b),
+                              "partial": b < a + step}, **run_times(runs)))
+        return rows
+
+    def watch_figures(self, since, until):
+        """forge-stats-watch's figures (designs/0045): {name: (value,
+        samples)}."""
+        got = self.figures(since, until)
+        hours = (until - since).total_seconds() / 3600
+        busy = [v["busy"] for v in got["busy"].values()
+                if v["reviewer"] and v["listed_hours"] >= 0.9 * hours]
+        slots = got["merge_slots"]
+        return {"hand_backs_per_merge": (got["hand_backs"]["per_merge"],
+                                         got["merges"]),
+                "prs_per_slot": (slots["prs_per_slot"], slots["slots"]),
+                "reviewer_busy": (100 * max(busy) if busy else None,
+                                  len(busy)),
+                "runs_per_merge": (got["runs_per_merge"], got["merges"])}
+
+
+# ------------------------------------------------------------- history
+
+HISTORY_KEYS = ("merges", "arrivals", "states", "runs_total",
+                "runs_per_merge", "merge_slots", "hand_backs",
+                "head_checks", "batch_checks", "slot_hours", "recuts",
+                "right_of_way_share",
+                "overdue_mean", "runs_per_merged_pr", "approval_to_merge",
+                "run_seconds", "run_seconds_by_kind")
+
+
+def graph_row(fig):
+    """What the page graphs of one hour, from its figures or its
+    history line (whose older lines lack some: those are None)."""
+    lat = fig.get("approval_to_merge") or {}
+    lat = lat.get("github_minutes") or lat.get("local_minutes") or {}
+    return {"merges": fig.get("merges"),
+            "runs_per_merge": fig.get("runs_per_merge"),
+            "runs_per_merged_pr": (fig.get("runs_per_merged_pr")
+                                   or {}).get("mean"),
+            "prs_per_slot": (fig.get("merge_slots")
+                             or {}).get("prs_per_slot"),
+            "approval_median": lat.get("median"),
+            "approval_p90": lat.get("p90"),
+            "approval_n": lat.get("n")}
+
+
+def had_records(line):
+    """Whether a history line's hour had the Merger ticking at all."""
+    states = line.get("states") or {}
+    return any(v for k, v in states.items() if k != NO_TICKS)
+
+
+def history_lines(lines):
+    """{hour: line} of flow-history.jsonl's lines."""
+    out = {}
+    for line in lines:
+        try:
+            got = json.loads(line)
+            states = got.get("states")
+            if isinstance(states, dict):
+                for old, new in LEGACY_STATES.items():
+                    if old in states:
+                        states[new] = states.get(new, 0) + states.pop(old)
+            out[got["hour"]] = got
+        except (ValueError, KeyError, TypeError):
+            continue
+    return out
+
+
+def graph_hours_from_history(history, until, hours=24):
+    """Flow.graph_hours() from flow-history.jsonl's lines, for a saved
+    flow.json written before the page had graphs. An hour with no line,
+    or no Merger record, is a gap."""
+    by = history_lines(history)
+    top = until.replace(minute=0, second=0, microsecond=0)
+    rows = []
+    for k in range(hours, 0, -1):
+        hour = stamp(top - k * HOUR)
+        line = by.get(hour)
+        row = {"hour": hour, "records": bool(line and had_records(line))}
+        if row["records"]:
+            row.update(graph_row(line))
+        rows.append(row)
+    return rows
+
+
+def build_times_from_history(history, until, days=HISTORY_DAYS,
+                             size=BUCKET_HOURS):
+    """Flow.build_times() from flow-history.jsonl's lines: each
+    bucket's mean is its hours' means weighted by their runs. A median
+    can't be put together from hours', so it is None."""
+    by = history_lines(history)
+    step = size * HOUR
+    top = until.replace(hour=until.hour - until.hour % size, minute=0,
+                        second=0, microsecond=0)
+    rows = []
+    for k in range(days * 24 // size - 1, -1, -1):
+        a = top - k * step
+        b = min(a + step, until)
+        row = {"since": stamp(a), "until": stamp(b),
+               "partial": b < a + step}
+        for name, _ in RUN_KINDS:
+            n = total = 0
+            for h in range(size):
+                got = ((by.get(stamp(a + h * HOUR)) or {})
+                       .get("run_seconds_by_kind") or {}).get(name) or {}
+                if got.get("n") and got.get("mean") is not None:
+                    n += got["n"]
+                    total += got["n"] * got["mean"]
+            row[name] = {"n": n, "mean": round(total / n) if n else None,
+                         "median": None, "p90": None}
+        rows.append(row)
+    return rows
+
+
+def with_graphs(data, history):
+    """`data` (a flow.json), with the graphs' figures from
+    flow-history.jsonl's lines where it has none of its own."""
+    data = dict(data)
+    until = parse_time(data["generated"])
+    if "graph_hours" not in data:
+        data["graph_hours"] = graph_hours_from_history(history, until)
+    if "build_times" not in data:
+        data["build_times"] = build_times_from_history(history, until)
+    return data
+
+
+def append_history(flow, path):
+    """Append one line for each whole hour not yet in `path`, from at
+    most HISTORY_DAYS ago. Returns how many were added."""
+    last = None
+    for line in read_lines(path):
+        try:
+            last = parse_time(json.loads(line)["hour"])
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+    top = flow.now.replace(minute=0, second=0, microsecond=0)
+    first = top - HISTORY_DAYS * DAY
+    if flow.records:
+        # The first whole hour the records cover.
+        start = flow.records[0]["_t"]
+        hour = start.replace(minute=0, second=0, microsecond=0)
+        first = max(first, hour if hour == start else hour + HOUR)
+    if last is not None:
+        first = max(first, last + HOUR)
+    lines = []
+    hour = first
+    while hour + HOUR <= top:
+        got = flow.figures(hour, hour + HOUR)
+        lines.append(json.dumps(dict({"hour": stamp(hour)}, **{
+            k: got[k] for k in HISTORY_KEYS}), sort_keys=True))
+        hour += HOUR
+    if lines:
+        with open(path, "a") as handle:
+            handle.write("\n".join(lines) + "\n")
+    return len(lines)
+
+
+# -------------------------------------------------------------- GitHub
+
+APPROVAL_FIELDS = ("number reviews(states: APPROVED, first: 1) "
+                   "{ nodes { submittedAt } }")
+
+
+def first_approvals(token, repo, numbers, cache, call=github.api_call):
+    """`cache` ({str(number): time or None}) with the first approving
+    review of each of `numbers` not in it yet, from GitHub."""
+    owner, name = repo.split("/", 1)
+    wanted = sorted({n for n in numbers if str(n) not in cache})
+    for start in range(0, len(wanted), stats.BATCH):
+        part = wanted[start:start + stats.BATCH]
+        body = " ".join("p%d: pullRequest(number: %d) { %s }"
+                        % (n, n, APPROVAL_FIELDS) for n in part)
+        status, got = github.graphql(token, stats.QUERY % body,
+                                     {"owner": owner, "name": name},
+                                     call=call)
+        found = ((got or {}).get("data") or {}).get("repository") or {}
+        if status != 200 or not found:
+            raise RuntimeError("GitHub answered %s: %s"
+                               % (status, json.dumps(got)[:200]))
+        for n in part:
+            nodes = (((found.get("p%d" % n) or {}).get("reviews") or {})
+                     .get("nodes") or [])
+            cache[str(n)] = nodes[0].get("submittedAt") if nodes else None
+    return cache
+
+
+def labelled_open(token, repo, label, call=github.api_call):
+    """The open pull requests carrying `label`, a set of numbers, from
+    GitHub's issue list (one request a hundred)."""
+    status, items = github.paged(
+        token, "/repos/%s/issues?state=open&labels=%s"
+        % (repo, urllib.parse.quote(label, safe="")), call=call)
+    if status != 200:
+        raise RuntimeError("GitHub answered %s for the %s label"
+                           % (status, label))
+    return {i["number"] for i in items if isinstance(i, dict)
+            and "pull_request" in i and isinstance(i.get("number"), int)}
+
+
+# ---------------------------------------------------------------- page
+
+# The categorical slots, in their fixed order, one for each state.
+COLOURS = {
+    MERGING: ("#008300", "#008300"),
+    SEARCH: ("#e34948", "#e66767"),
+    BATCH_WAIT: ("#2a78d6", "#3987e5"),
+    HEAD_WAIT: ("#1baf7a", "#199e70"),
+    HANDED: ("#eb6834", "#d95926"),
+    HELD: ("#6250d6", "#9085e9"),
+    NOTHING: ("#e87ba4", "#d55181"),
+    NO_TICKS: ("#898781", "#5d5c58"),
+}
+WHAT = {
+    MERGING: "the tick merged",
+    SEARCH: "a batch top went red; its members are being sorted out",
+    BATCH_WAIT: "waiting for the run of a batch's top",
+    HEAD_WAIT: "waiting for a head's own check, or its update",
+    HANDED: "every eligible pull request is back with its author",
+    HELD: "approved pull requests, but every one held (check pending,"
+          " stacked, Blocked-by): nothing may merge",
+    NOTHING: "no approved pull request",
+    NO_TICKS: "no Merger record for over %d minutes" % (
+        GAP.total_seconds() // 60),
+}
+
+CSS = """
+:root{color-scheme:light;--bg:#f9f9f7;--card:#fcfcfb;--ink:#0b0b0b;
+--ink2:#52514e;--muted:#898781;--grid:#e1e0d9;--axis:#c3c2b7;
+--ring:rgba(11,11,11,.10);--c1:#2a78d6;--c2:#eb6834;--ok:#2f8f4e;
+--warn:#c2410c;--bad:#c62828;--amber:#b45309;--onc:#fff;%s}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#0d0d0d;
+--card:#1a1a19;--ink:#f0efec;--ink2:#c3c2b7;--grid:#2c2c2a;--axis:#383835;
+--ring:rgba(255,255,255,.10);--c1:#3987e5;--c2:#d95926;--ok:#3fae64;
+--warn:#ea7a3c;--bad:#ef6b6b;--amber:#f0a33a;--onc:#111;%s}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);
+font:15px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:980px;margin:0 auto;padding:12px}
+h1{font-size:20px;margin:8px 0 2px}h2{font-size:16px;margin:0 0 8px}
+.sub{color:var(--ink2);margin:0 0 12px}
+section{background:var(--card);border:1px solid var(--ring);
+border-radius:8px;padding:12px;margin:0 0 12px;overflow-x:auto}
+table{border-collapse:collapse;width:100%%;font-variant-numeric:tabular-nums}
+th,td{text-align:right;padding:3px 6px;border-bottom:1px solid var(--grid);
+white-space:nowrap}th:first-child,td:first-child{text-align:left;
+white-space:normal}th{color:var(--ink2);font-weight:600}
+.note{color:var(--muted);font-size:13px;margin:6px 0 0}
+.key{display:flex;flex-wrap:wrap;gap:4px 14px;margin:8px 0 0;font-size:13px}
+.key span{display:inline-flex;align-items:center;gap:5px}
+.sw{width:11px;height:11px;border-radius:3px;display:inline-block}
+.bar{display:flex;height:16px;gap:2px;min-width:120px}
+.bar i{display:block;height:100%%;border-radius:2px}
+.hbar{background:var(--grid);border-radius:3px;height:10px;min-width:80px}
+.hbar i{display:block;height:100%%;border-radius:3px;background:var(--s2)}
+svg text{fill:var(--muted);font-size:10px}
+svg .grid{stroke:var(--grid);stroke-width:1}
+svg .axis{stroke:var(--axis);stroke-width:1}
+svg .ref{stroke:var(--ink2);stroke-width:1;stroke-dasharray:4 3}
+svg text.reft,svg text.lab{fill:var(--ink2)}
+svg .line{fill:none;stroke-width:2;stroke-linejoin:round;
+stroke-linecap:round}
+svg .dot{stroke:var(--card);stroke-width:2}
+svg .zero{fill:var(--axis)}
+svg .partial{fill-opacity:.4}
+svg .hit{fill:transparent}svg .hit:hover{fill:var(--ring)}
+.charts{display:grid;grid-template-columns:repeat(auto-fit,
+minmax(280px,1fr));gap:12px;margin:10px 0}
+figure.chart{margin:0;min-width:0}
+.train{margin:0 0 10px}.train .lab{font-size:13px;color:var(--ink2);
+margin:0 0 4px}.cars{display:flex;flex-wrap:wrap;gap:4px;align-items:center}
+.car{display:inline-block;min-width:58px;padding:3px 6px;border-radius:4px;
+text-align:center;font-size:13px;font-variant-numeric:tabular-nums;
+border:2px solid var(--axis);color:var(--ink);text-decoration:none}
+.car.top{border-style:double;border-width:4px}
+.t-testing .car{border-color:var(--c1)}
+.t-green .car{border-color:var(--ok);background:var(--ok);color:var(--card)}
+.t-red .car{border-color:var(--c2)}
+.urgent{color:var(--warn);font-weight:600}
+.cars{row-gap:12px}
+.carriage{position:relative;display:inline-flex;flex-wrap:wrap;gap:3px;
+align-items:center;padding:4px 5px 8px;margin:0 0 6px;border:2px solid
+var(--axis);border-radius:9px;background:var(--card)}
+.carriage:before,.carriage:after{content:"";position:absolute;bottom:-7px;
+width:10px;height:10px;border-radius:50%%;background:var(--ink2);
+border:2px solid var(--card)}
+.carriage:before{left:8px}.carriage:after{right:8px}
+.carriage.van{border-style:dashed}
+.carriage .tail{position:absolute;right:-5px;top:5px;width:7px;height:7px;
+border-radius:50%%;background:var(--axis);border:1px solid var(--ink)}
+.coupling{display:inline-block;width:10px;height:3px;border-radius:2px;
+background:var(--ink2);margin:0 -4px 6px}
+.carriage.mini{padding:1px 3px 6px;margin:0 2px 0 0}
+.carriage.mini .car{min-width:22px;padding:0 3px}
+.carriage.mini:before,.carriage.mini:after{width:7px;height:7px;bottom:-5px}
+.engine{flex:none;overflow:visible;margin:0 0 4px}
+.engine .body{fill:var(--ink2)}.engine .roof{fill:var(--ink)}
+.engine .win{fill:var(--card)}.engine .wheel{fill:var(--ink);
+stroke:var(--card);stroke-width:1.5}
+.engine .lamp{fill:var(--axis);stroke:var(--ink);stroke-width:.8}
+.engine .puff{fill:var(--muted);opacity:.45}
+.engine .pole{stroke:var(--ink);stroke-width:1.2}
+.engine .flag,.engine .pole{display:none}
+.t-green .engine .flag,.t-green .engine .pole{display:inline}
+.t-green .engine .flag{fill:var(--ok)}.t-green .engine .lamp{fill:var(--ok)}
+.t-red .engine .lamp{fill:var(--bad)}
+.t-testing .engine .lamp{fill:var(--amber)}
+.t-testing .engine .puff{transform-box:fill-box;transform-origin:center;
+animation:puff 2.4s ease-out infinite}
+.t-testing .engine .p2{animation-delay:.8s}
+.t-testing .engine .p3{animation-delay:1.6s}
+@keyframes puff{0%%{opacity:.7;transform:translate(3px,5px) scale(.6)}
+100%%{opacity:0;transform:translate(-4px,-4px) scale(1.5)}}
+@media (prefers-reduced-motion:reduce){.engine .puff{animation:none
+!important}}
+.train.legend{display:inline-flex;align-items:center;gap:4px;margin:0}
+.train.legend .engine{width:40px;height:26px;margin:0}
+.siding .cars{opacity:.85}
+.rtrain{margin:0 0 8px}.rtrain .lab{font-size:13px;color:var(--ink2);
+margin:0 0 3px}.rtrain .cars{row-gap:12px}
+.rtrain.gone .engine .puff{display:none}
+.t-partly .engine .lamp{fill:var(--amber)}
+.rtrain .car.m-left,.rtrain .car.m-recut,.rtrain .car.m-waiting{
+background:none}.rtrain .car.m-left{border-color:var(--axis)}
+.ob{display:inline-block;padding:0 6px;border-radius:9px;font-size:12px;
+font-weight:600;line-height:18px;border:1px solid var(--axis);
+color:var(--ink)}
+.ob.o-merged{background:var(--ok);border-color:var(--ok);color:var(--onc)}
+.ob.o-partly-merged{border-color:var(--ok);color:var(--ok)}
+.ob.o-red{background:var(--bad);border-color:var(--bad);color:var(--onc)}
+.ob.o-re-cut{border-color:var(--amber);color:var(--amber)}
+.ob.o-running{border-color:var(--c1);color:var(--c1)}
+.car.m-merged{background:var(--ok);border-color:var(--ok)}
+.car.m-merged,.car.m-merged a,.car.m-culprit,.car.m-culprit a{
+color:var(--onc)}
+.car.m-culprit{background:var(--bad);border-color:var(--bad)}
+.car.m-left{border-style:dashed;color:var(--muted)}
+.car.m-left a{color:var(--muted)}
+.car.m-recut{border-color:var(--amber)}
+.car.m-waiting{border-color:var(--c1)}
+.car.lg{min-width:20px;padding:0 3px;margin:0 4px 0 0}
+.pri{display:inline-block;margin:0 0 0 3px;padding:0 4px;border-radius:4px;
+font-size:11px;font-weight:700;line-height:15px;vertical-align:1px}
+.pri.p-urgent{background:var(--bad);color:var(--onc)}
+.pri.p-elevated{background:var(--amber);color:var(--onc)}
+.t-green .car .pri{outline:1px solid var(--card)}
+.dot{display:inline-block;width:10px;height:10px;margin:0 6px 0 0;
+vertical-align:0}
+.dot.d-green{background:var(--ok);border-radius:50%%}
+.dot.d-orange{border:2px solid var(--amber);border-radius:50%%;
+background:linear-gradient(90deg,var(--amber) 50%%,transparent 50%%)}
+.dot.d-red{background:var(--bad);border-radius:2px;
+transform:rotate(45deg) scale(.85)}
+.vh{position:absolute;width:1px;height:1px;overflow:hidden;
+clip:rect(0 0 0 0);white-space:nowrap}
+ul.stack,ul.stack ul{list-style:none;margin:0;padding:0 0 0 16px}
+ul.stack{padding:0}ul.stack ul{border-left:1px solid var(--axis);
+margin-left:6px}ul.stack li{margin:1px 0}
+ul.stack li li:before{content:"";display:inline-block;width:10px;
+border-top:1px solid var(--axis);vertical-align:middle;margin:0 4px 0 -16px}
+p.singles{line-height:1.9}p.singles .one{white-space:nowrap;margin-right:.6em}details.stk{margin:0 0 6px}details.stk summary{cursor:pointer}
+a{color:var(--c1)}
+figcaption b{display:block;font-size:14px}
+figcaption .note{display:block;margin:2px 0 4px}
+.ln{width:14px;height:2px;border-radius:1px;display:inline-block}
+details{font-size:13px;margin:4px 0 0}summary{color:var(--ink2);
+cursor:pointer}
+.tile{display:grid;grid-template-columns:repeat(auto-fit,
+minmax(200px,1fr));gap:10px;margin:0 0 10px}
+.tile div{border:1px solid var(--ring);border-radius:8px;padding:8px 10px}
+.tile .v{font-size:28px;font-weight:600}
+.tile .l{color:var(--ink2);font-size:13px}
+.now{font-size:14px}.now b{font-variant-numeric:tabular-nums}
+"""
+
+
+def ordinal(n):
+    """1st, 2nd, 3rd, 4th, ..., 11th, 12th, 13th, 21st."""
+    suffix = "th" if 10 <= n % 100 <= 20 else {1: "st", 2: "nd",
+                                                3: "rd"}.get(n % 10, "th")
+    return "%d%s" % (n, suffix)
+
+
+def esc(value):
+    return html.escape("-" if value is None else str(value))
+
+
+def num(value, digits=1):
+    if value is None:
+        return "-"
+    if isinstance(value, float):
+        return "%.*f" % (digits, value)
+    return str(value)
+
+
+def minutes_text(m):
+    if m is None:
+        return "-"
+    return "%d min" % m if m < 120 else "%.1f h" % (m / 60)
+
+
+def css_vars():
+    light = "".join("--s%d:%s;" % (i, COLOURS[s][0])
+                    for i, s in enumerate(STATES))
+    dark = "".join("--s%d:%s;" % (i, COLOURS[s][1])
+                   for i, s in enumerate(STATES))
+    return CSS % (light, dark)
+
+
+def state_var(state):
+    return "var(--s%d)" % STATES.index(state)
+
+
+def key_html():
+    return '<div class="key">%s</div>' % "".join(
+        '<span><i class="sw" style="background:%s"></i>%s</span>'
+        % (state_var(s), esc(s)) for s in STATES)
+
+
+def hourly_svg(rows):
+    """Minutes in each state, one stacked column an hour."""
+    width, height, left, bottom = 720, 190, 28, 18
+    col = (width - left) / max(1, len(rows))
+    scale = (height - bottom - 6) / 60.0
+    parts = ['<svg viewBox="0 0 %d %d" width="100%%" role="img" '
+             'aria-label="Minutes in each Merger state, each hour">'
+             % (width, height)]
+    for m in (0, 30, 60):
+        y = height - bottom - m * scale
+        parts.append('<line x1="%d" x2="%d" y1="%.1f" y2="%.1f" '
+                     'style="stroke:var(--grid)"/><text x="0" y="%.1f">%d'
+                     '</text>' % (left, width, y, y, y + 3, m))
+    for i, row in enumerate(rows):
+        x = left + i * col + 1
+        y = height - bottom
+        for state in STATES:
+            m = row["states"].get(state, 0)
+            if m <= 0:
+                continue
+            h = m * scale
+            y -= h
+            parts.append(
+                '<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" '
+                'rx="1.5" style="fill:%s"><title>%s %s: %.0f min</title></rect>'
+                % (x, y, col - 2, max(0.5, h - 1), state_var(state),
+                   esc(row["hour"][11:16]), esc(state), m))
+        if i % 3 == 0:
+            parts.append('<text x="%.1f" y="%d">%s</text>'
+                         % (x, height - 4, esc(row["hour"][11:13])))
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+# The graphs' two series colours: the categorical slots 1 and 2.
+SERIES = ("var(--c1)", "var(--c2)")
+# Targets: the owner's bar for merges, and where builds per pull request
+# would be with full batching.
+MERGE_BAR = 10
+RUNS_PER_MERGE_TARGET = 1.1
+RUNS_PER_PR_TARGET = 2
+
+
+def nice_ticks(top):
+    """Clean y ticks from 0 to at least `top`: 0 and up to 4 more."""
+    top = top if top and top > 0 else 1
+    base = 10 ** math.floor(math.log10(top / 4))
+    for m in (1, 2, 2.5, 5, 10):
+        step = base * m
+        if top / step <= 4:
+            break
+    count = math.ceil(top / step - 1e-9)
+    return [round(step * i, 6) for i in range(count + 1)]
+
+
+def tick_text(value):
+    return ("%d" % value if value == int(value)
+            else ("%.2f" % value).rstrip("0"))
+
+
+def chart(cid, title, desc, unit, slots, series, ticks_x, ref=None,
+          bars=False, x_label="hour (UTC)", gap="no value", partial=()):
+    """One small graph, as inline SVG: `slots` names each x position
+    (for its tooltip), `series` is [(name, values)] with None for a
+    gap, `ticks_x` is [(index, text)], `ref` an optional (value, text)
+    reference line. Bars for one series, else lines. A gap draws
+    nothing, and `gap` says why under a run of three or more; a zero
+    bar is a stub on the baseline. A bar whose slot is in `partial` (the
+    hour under way) is drawn lighter: so far, not a whole hour."""
+    width, height = 360, 200
+    left, right, top, bottom = 30, 10, 18, 30
+    multi = len(series) > 1
+    if multi:
+        right = 44
+    values = [v for _, vs in series for v in vs if v is not None]
+    ticks = nice_ticks(max(values + ([ref[0] * 1.15] if ref else []),
+                           default=0))
+    y_top = ticks[-1]
+    plot_w, plot_h = width - left - right, height - top - bottom
+    col = plot_w / max(1, len(slots))
+
+    def x(i):
+        return left + (i + 0.5) * col
+
+    def y(v):
+        return top + plot_h * (1 - v / y_top)
+    parts = ['<svg viewBox="0 0 %d %d" width="100%%" role="img" '
+             'aria-labelledby="%s-t %s-d"><title id="%s-t">%s</title>'
+             '<desc id="%s-d">%s</desc>'
+             % (width, height, cid, cid, cid, esc(title), cid, esc(desc))]
+    for t in ticks:
+        parts.append('<line x1="%d" x2="%d" y1="%.1f" y2="%.1f" class="%s"/>'
+                     '<text x="%d" y="%.1f" text-anchor="end">%s</text>'
+                     % (left, width - right, y(t), y(t),
+                        "axis" if t == 0 else "grid", left - 4, y(t) + 3.5,
+                        tick_text(t)))
+    parts.append('<text x="0" y="9">%s</text>' % esc(unit))
+    parts.append('<text x="%d" y="%d" text-anchor="end">%s</text>'
+                 % (width - right, height - 2, esc(x_label)))
+    for i, text in ticks_x:
+        parts.append('<text x="%.1f" y="%d" text-anchor="middle">%s</text>'
+                     % (x(i), top + plot_h + 13, esc(text)))
+    if ref:
+        # The line across the plot, keyed above it, clear of the marks.
+        key_x = width - right - 6 * len(ref[1]) - 22
+        parts.append('<line x1="%d" x2="%d" y1="%.1f" y2="%.1f" '
+                     'class="ref"/><line x1="%d" x2="%d" y1="6" y2="6" '
+                     'class="ref"/><text x="%d" y="9" class="reft">%s</text>'
+                     % (left, width - right, y(ref[0]), y(ref[0]), key_x,
+                        key_x + 16, key_x + 20, esc(ref[1])))
+    if not values:
+        parts.append('<text x="%.1f" y="%.1f" text-anchor="middle" '
+                     'class="reft">no data yet</text>'
+                     % (left + plot_w / 2, top + plot_h / 2))
+    ends = []
+    for k, (name, vs) in enumerate(series):
+        colour = SERIES[k]
+        if bars:
+            w = min(24.0, col - 2)
+            r = min(4.0, w / 2)
+            for i, v in enumerate(vs):
+                if v is None:
+                    continue
+                if v == 0:
+                    parts.append('<rect x="%.1f" y="%.1f" width="%.1f" '
+                                 'height="1.5" class="zero"/>'
+                                 % (x(i) - w / 2, y(0) - 1.5, w))
+                    continue
+                x0, y0, h = x(i) - w / 2, y(v), y(0) - y(v)
+                rr = min(r, h)
+                parts.append(
+                    '<path d="M%.1f %.1fV%.1fQ%.1f %.1f %.1f %.1fH%.1fQ%.1f '
+                    '%.1f %.1f %.1fV%.1fZ" style="fill:%s"%s/>'
+                    % (x0, y(0), y0 + rr, x0, y0, x0 + rr, y0, x0 + w - rr,
+                       x0 + w, y0, x0 + w, y0 + rr, y(0), colour,
+                       ' class="partial"' if i in partial else ""))
+            continue
+        runs, run = [], []
+        for i, v in enumerate(vs):
+            if v is None:
+                if run:
+                    runs.append(run)
+                run = []
+            else:
+                run.append((x(i), y(v)))
+        if run:
+            runs.append(run)
+        for run in runs:
+            if len(run) > 1:
+                parts.append('<path d="M%s" class="line" style="stroke:%s"/>'
+                             % ("L".join("%.1f %.1f" % p for p in run),
+                                colour))
+        dots = [run[0] for run in runs if len(run) == 1]
+        if runs:
+            dots.append(runs[-1][-1])
+            ends.append((runs[-1][-1], name))
+        for px, py in dots:
+            parts.append('<circle cx="%.1f" cy="%.1f" r="4" class="dot" '
+                         'style="fill:%s"/>' % (px, py, colour))
+    # Direct labels at the lines' ends, unless they would collide.
+    if multi and len(ends) == len(series) and all(
+            abs(a[0][1] - b[0][1]) >= 11 for a in ends for b in ends
+            if a is not b):
+        for (px, py), name in ends:
+            parts.append('<text x="%.1f" y="%.1f" class="lab">%s</text>'
+                         % (px + 7, py + 3.5, esc(name)))
+    # Say so under a run of 3 or more slots with no value at all.
+    empty = [all(vs[i] is None for _, vs in series)
+             for i in range(len(slots))]
+    i = 0
+    while values and i < len(slots):
+        j = i
+        while j < len(slots) and empty[j]:
+            j += 1
+        if j - i >= 3:
+            parts.append('<text x="%.1f" y="%.1f" text-anchor="middle">'
+                         "%s</text>" % ((x(i) + x(j - 1)) / 2, y(0) - 5,
+                                        esc(gap)))
+        i = j + 1
+    # A hit target a slot, the whole plot high, carrying its values.
+    for i, slot in enumerate(slots):
+        said = ["%s: %s" % (name, num(vs[i], 2) if isinstance(vs[i], float)
+                            else vs[i]) for name, vs in series
+                if vs[i] is not None]
+        parts.append('<rect x="%.1f" y="%d" width="%.1f" height="%.1f" '
+                     'class="hit"><title>%s: %s</title></rect>'
+                     % (left + i * col, top, col, plot_h, esc(slot),
+                        esc("; ".join(said) or gap)))
+    parts.append("</svg>")
+    key = ""
+    if multi:
+        key = '<div class="key">%s</div>' % "".join(
+            '<span><i class="ln" style="background:%s"></i>%s</span>'
+            % (SERIES[k], esc(name)) for k, (name, _) in enumerate(series))
+    rows = [[esc(slot)] + [esc(num(vs[i], 2) if isinstance(vs[i], float)
+                               else vs[i]) for _, vs in series]
+            for i, slot in enumerate(slots)]
+    return ('<figure class="chart"><figcaption><b>%s</b><span class="note">'
+            '%s</span></figcaption>%s%s<details><summary>Values</summary>%s'
+            "</details></figure>"
+            % (esc(title), esc(desc), "".join(parts), key,
+               table([""] + [name for name, _ in series], rows)))
+
+
+def hour_ticks(rows):
+    """Every 6th hour's label, as HH."""
+    return [(i, row["hour"][11:13]) for i, row in enumerate(rows)
+            if int(row["hour"][11:13]) % 6 == 0]
+
+
+def graph_values(rows, key, scale=1.0):
+    return [None if not row.get("records") or row.get(key) is None
+            else row[key] / scale for row in rows]
+
+
+def latency_scale(rows):
+    """Minutes, or hours when the p90 runs past 3 hours."""
+    worst = max([v for v in graph_values(rows, "approval_p90")
+                 if v is not None], default=0)
+    return (60.0, "hours") if worst > 180 else (1.0, "minutes")
+
+
+def whole_hours(rows):
+    """`rows` without the hour under way: a ratio over part of an hour
+    says little."""
+    return [r for r in rows if not r.get("partial")]
+
+
+def flow_graphs(rows):
+    """Section 2's graph: merges each hour, against the bar, and the
+    hour under way so far, lighter."""
+    slots = [r["hour"][11:16] + ("\u2013%s so far" % r["until"][11:16]
+                                 if r.get("partial") and r.get("until")
+                                 else "") for r in rows]
+    return '<div class="charts">%s</div>' % chart(
+        "merges", "Merges per hour, last 24 h",
+        "Pull requests merged in each whole hour (UTC), against the bar "
+        "of %d an hour, and, lighter at the right, the hour under way so "
+        "far. A gap is an hour with no Merger record; a stub on the "
+        "baseline is an hour with none merged." % MERGE_BAR,
+        "merges/h", slots, [("merges", graph_values(rows, "merges"))],
+        hour_ticks(rows), ref=(MERGE_BAR, "bar %d/h" % MERGE_BAR),
+        bars=True, gap="no records",
+        partial={i for i, r in enumerate(rows) if r.get("partial")})
+
+
+def efficiency_graphs(rows):
+    rows = whole_hours(rows)
+    slots = [r["hour"][11:16] for r in rows]
+    ticks = hour_ticks(rows)
+    return '<div class="charts">%s%s%s</div>' % (
+        chart("rpm", "Builds per merge, each hour",
+              "All build-check runs started in the hour, divided by the "
+              "pull requests merged in it. Full batching brings it towards "
+              "about %s. A gap is an hour with no merge."
+              % RUNS_PER_MERGE_TARGET, "builds per merge", slots,
+              [("builds per merge", graph_values(rows, "runs_per_merge"))],
+              ticks, ref=(RUNS_PER_MERGE_TARGET, "target %s"
+                          % RUNS_PER_MERGE_TARGET)),
+        chart("rppr", "Builds per merged PR, each hour",
+              "For the pull requests merged in the hour, the mean of each "
+              "one's own runs from its first push to its merge: its head "
+              "runs and the batch runs it was in. The optimum is about %d. A "
+              "gap is an hour with no merge." % RUNS_PER_PR_TARGET,
+              "builds per PR", slots,
+              [("builds per merged PR",
+                graph_values(rows, "runs_per_merged_pr"))],
+              ticks, ref=(RUNS_PER_PR_TARGET, "optimum %d"
+                          % RUNS_PER_PR_TARGET)),
+        chart("pps", "Pull requests per merge slot, each hour",
+              "Pull requests merged in the hour, over the green runs they "
+              "rested on. Higher means more merged on each green run. A gap "
+              "is an hour with no merge.",
+              "PRs per slot", slots,
+              [("PRs per slot", graph_values(rows, "prs_per_slot"))],
+              ticks))
+
+
+def latency_graphs(rows):
+    rows = whole_hours(rows)
+    scale, unit = latency_scale(rows)
+    slots = [r["hour"][11:16] for r in rows]
+    return '<div class="charts">%s</div>' % chart(
+        "lat", "First approval to merge, each hour",
+        "For the pull requests merged in the hour, the time from their "
+        "first approval to their merge: median and p90, in %s. A gap "
+        "is an hour with no merge." % unit,
+        unit, slots,
+        [("median", graph_values(rows, "approval_median", scale)),
+         ("p90", graph_values(rows, "approval_p90", scale))],
+        hour_ticks(rows))
+
+
+def cpu_text(got):
+    """"41.0 of 48 cores (96 CPUs)", a window's CPU demand."""
+    if not got or got.get("cpus") is None:
+        return "-"
+    return "%s of %s cores (%s CPUs)" % (num(got["cpus"], 1),
+                                         got.get("host_cores"),
+                                         got.get("host_cpus"))
+
+
+def cpu_days_html(days):
+    rows = [[esc(d["day"]), str(d["runs"]), cpu_text(d),
+             "%s CPU-s" % num(d.get("head_cpu_median"), 0)]
+            for d in days if d.get("runs")]
+    if not rows:
+        return "<p class=\"note\">No CPU records.</p>"
+    return table(["day (UTC)", "runs", "CPU used", "per head run, median"],
+                 rows)
+
+
+def build_graphs(rows):
+    """Run time of the build check, mean and median, 6-hour buckets."""
+    slots = ["%s %s-%s%s" % (r["since"][5:10], r["since"][11:13],
+                             r["until"][11:13] if r["until"][11:13] != "00"
+                             else "24", " so far" if r["partial"] else "")
+             for r in rows]
+    ticks = [(i, r["since"][5:10]) for i, r in enumerate(rows)
+             if r["since"][11:13] == "00"]
+    ticks = ticks[1::2] if len(ticks) > 4 else ticks
+
+    def values(kind, key):
+        return [None if (r.get(kind) or {}).get(key) is None
+                else round(r[kind][key] / 60, 1) for r in rows]
+    out = []
+    for kind, what in (("head", "Head runs"), ("batch", "Batch runs")):
+        out.append(chart(
+            "bt-" + kind, "%s: build time, last 7 days" % what,
+            "The build check's run time, in minutes, of the %s that built "
+            "to a verdict, in 6-hour buckets (UTC): mean and median. A gap "
+            "is a bucket with none." % what.lower(), "minutes", slots,
+            [("mean", values(kind, "mean")),
+             ("median", values(kind, "median"))], ticks, x_label="day (UTC)"))
+    return '<div class="charts">%s</div>' % "".join(out)
+
+
+def share_bar(states):
+    total = sum(states.values()) or 1
+    return '<div class="bar">%s</div>' % "".join(
+        '<i style="width:%.2f%%;background:%s" title="%s: %.0f min"></i>'
+        % (100 * states[s] / total, state_var(s), esc(s), states[s])
+        for s in STATES if states.get(s))
+
+
+def table(head, rows):
+    return "<table><tr>%s</tr>%s</table>" % (
+        "".join("<th>%s</th>" % esc(h) for h in head),
+        "".join("<tr>%s</tr>" % "".join("<td>%s</td>" % c for c in row)
+                for row in rows))
+
+
+def per_hour(fig, minutes):
+    """Minutes an hour, so windows of every length compare."""
+    return minutes / fig["hours"] if fig["hours"] else 0
+
+
+def glance(w, names, head):
+    """The figures the owner reads first: merges an hour and the two
+    builds-per-pull-request figures, each beside its target."""
+    day = w["24h"]
+    tiles = [("%s /h" % num(day["merges_per_hour"]),
+              "merges an hour, last 24 h (bar %d)" % MERGE_BAR),
+             (num(day["runs_per_merge"], 2),
+              "builds per merge, last 24 h (target about %s)"
+              % RUNS_PER_MERGE_TARGET),
+             (num(day["runs_per_merged_pr"]["mean"], 2),
+              "builds per merged PR, last 24 h (optimum about %d)"
+              % RUNS_PER_PR_TARGET)]
+    rows = [["merges per hour"]
+            + [num(ratio(w[k]["merges"], w[k]["hours"], 1)) for k in names]
+            + ["%d" % MERGE_BAR],
+            ["Builds per merge (all build runs &divide; PRs merged)"]
+            + [num(w[k]["runs_per_merge"], 2) for k in names]
+            + ["&asymp; %s" % RUNS_PER_MERGE_TARGET],
+            ["Builds per merged PR along its own path"]
+            + [num(w[k]["runs_per_merged_pr"]["mean"], 2) for k in names]
+            + ["&asymp; %d" % RUNS_PER_PR_TARGET]]
+    return ('<section><h2>At a glance</h2><div class="tile">%s</div>%s'
+            '<p class="note">Builds per merge counts every build-check run '
+            "started in the window (heads, batch predictions, the default "
+            "branch, stopped runs and reruns) over the pull requests merged "
+            "in it; full batching brings it towards one build a merge. "
+            "Builds per merged PR follows each pull request merged in the "
+            "window from its first push to its merge, and counts its own "
+            "head runs and the batch runs it was in; at best that is one "
+            "of each.</p></section>"
+            % ("".join('<div><div class="v">%s</div><div class="l">%s</div>'
+                       "</div>" % (esc(v), esc(l)) for v, l in tiles),
+               table(head + ["target"], rows)))
+
+
+def pr_link(data, pr):
+    """#N, linked to the pull request when the repository is known."""
+    if data.get("repo"):
+        return '<a href="https://github.com/%s/pull/%d">#%d</a>' % (
+            esc(data["repo"]), pr, pr)
+    return "#%d" % pr
+
+
+def train_class(state):
+    return ("t-green" if state.startswith("green") else "t-testing"
+            if state == "testing" else "t-red" if state in ("red",)
+            else "t-wait")
+
+
+# What a train's engine shows, by its class.
+ENGINE_SAYS = {"t-green": "green: merging, flag out",
+               "t-testing": "testing: steaming",
+               "t-red": "red: lamp lit red",
+               "t-wait": "waiting for a slot: standing"}
+# What a stack's status dot means, by its colour.
+DOT_SAYS = {GREEN: "can merge", ORANGE: "testing underway",
+            RED: "cannot merge"}
+PRI_MARK = {URGENT: "!!", ELEVATED: "!"}
+
+
+def engine_svg(cls, says=None):
+    """A small locomotive facing left, the way the train goes: puffs of
+    steam (moving only while it tests), a lamp at the front and a flag
+    on the cab once it is green. Colours come from the train's class."""
+    return (
+        '<svg class="engine" viewBox="0 0 66 42" width="66" height="42" '
+        'role="img" aria-label="engine, %s"><title>engine, %s</title>'
+        '<circle class="puff p1" cx="13" cy="9" r="3"/>'
+        '<circle class="puff p2" cx="9" cy="5" r="3.5"/>'
+        '<circle class="puff p3" cx="15" cy="2.5" r="2.5"/>'
+        '<rect class="body" x="10" y="11" width="7" height="8" rx="1"/>'
+        '<rect class="body" x="4" y="18" width="36" height="13" rx="4"/>'
+        '<rect class="body" x="38" y="9" width="20" height="22" rx="2"/>'
+        '<rect class="roof" x="36" y="7" width="24" height="3" rx="1"/>'
+        '<rect class="win" x="43" y="13" width="10" height="7" rx="1"/>'
+        '<path class="body" d="M0 35 L5 28 L7 35 Z"/>'
+        '<circle class="lamp" cx="5" cy="22" r="3"/>'
+        '<line class="pole" x1="57" y1="7" x2="57" y2="0"/>'
+        '<path class="flag" d="M57 0 L65 2.5 L57 5 Z"/>'
+        '<circle class="wheel" cx="14" cy="35" r="5"/>'
+        '<circle class="wheel" cx="29" cy="35" r="5"/>'
+        '<circle class="wheel" cx="49" cy="36" r="4"/></svg>'
+        % ((esc(says or ENGINE_SAYS[cls]),) * 2))
+
+
+def pri_html(data, pr):
+    """A priority badge for `pr`: "!!" urgent, "!" elevated, or
+    nothing."""
+    got = (data.get("priority") or {}).get(str(pr))
+    if not got or got.get("level") not in PRI_MARK:
+        return ""
+    return ('<span class="pri p-%s" title="%s"><span aria-hidden="true">'
+            '%s</span><span class="vh"> (%s)</span></span>'
+            % (got["level"], esc(got.get("why")), PRI_MARK[got["level"]],
+               esc(got["level"])))
+
+
+def dot_html(colour, why):
+    if colour not in DOT_SAYS:
+        return ""
+    said = DOT_SAYS[colour] + (": %s" % why if why else "")
+    return ('<i class="dot d-%s" role="img" aria-label="%s" title="%s">'
+            "</i>" % (colour, esc(said), esc(said)))
+
+
+def train_legend():
+    return ('<div class="key">%s<span><span class="carriage mini">'
+            '<span class="car">#</span></span>a carriage: a pull request '
+            "and the stacked layers that board with it</span>"
+            '<span><span class="carriage mini van"><span class="car lg top">'
+            "#</span></span>the guard's van: the top's carriage</span>"
+            "%s</div>" % ("".join(
+                '<span class="train %s legend">%s%s</span>'
+                % (cls, engine_svg(cls), esc(ENGINE_SAYS[cls]))
+                for cls in ("t-testing", "t-wait", "t-green", "t-red")),
+                pri_legend()))
+
+
+def pri_legend():
+    return ('<span><span class="pri p-urgent">!!</span> urgent: carries '
+            'the urgent label</span><span><span class="pri p-elevated">!'
+            "</span> elevated: the Merger puts it first all the same (it "
+            "fixes a red nightly or default branch) or it has right of "
+            "way</span>")
+
+
+# A finished recent train's engine, by its outcome: the class that
+# lights its lamp, and what it says. It has no steam: the train is gone.
+# One still running is drawn as it is now (`recent_engine`).
+OUTCOME_ENGINE = {"merged": ("t-green", "merged: green lamp, flag out"),
+                  "partly merged": ("t-partly", "partly merged: amber lamp"),
+                  "red": ("t-red", "red: red lamp"),
+                  "re-cut": ("t-recut", "re-cut: lamp unlit, no steam")}
+# A member's outcome in a recent train: its colour class and its name.
+MEMBER_SAYS = (("merged", "merged"), ("culprit", "the culprit: red on its "
+               "own, handed back"), ("left", "left the train"),
+               ("recut", "re-cut into a later train"),
+               ("waiting", "still in the train"))
+TRAIN_OUTCOMES = ("merged", "partly merged", "red", "re-cut", "running")
+
+
+def duration_text(minutes):
+    return "%d min" % minutes if minutes < 120 else "%.1f h" % (
+        minutes / 60)
+
+
+def recent_engine(data, t):
+    """(class, what it says, finished) for a recent train's engine. A
+    finished one by its outcome, with no steam. One still running as the
+    train it goes on as in "Trains now" (the same top, members a part of
+    its own) is drawn, else by its top's run: testing while that runs,
+    otherwise waiting for a slot."""
+    if t["outcome"] != "running":
+        cls, says = OUTCOME_ENGINE.get(t["outcome"], ("t-recut", None))
+        return cls, says, True
+    prs = set(t["prs"])
+    for live in data.get("trains") or ():
+        if live.get("train") is not None and live.get("prs") and \
+                live["prs"][-1] == t["prs"][-1] and set(live["prs"]) <= prs:
+            cls = train_class(live.get("state") or "")
+            break
+    else:
+        tops = t.get("tops") or []
+        cls = "t-testing" if tops and tops[-1]["res"] == "running" \
+            else "t-wait"
+    return cls, "still running, " + ENGINE_SAYS[cls], False
+
+
+def recent_html(data):
+    """The last trains, newest first: one row each, its outcome, when
+    it was cut and how long it ran, and its carriages with each member
+    coloured by what became of it."""
+    recent = data.get("recent_trains") or []
+    if not recent:
+        return ("<section><h2>Recent trains</h2><p class=\"note\">No "
+                "train in the Merger's records.</p></section>")
+    rows = []
+    for t in recent:
+        boxes = []
+        top_pr = t["prs"][-1]
+        for c, car in enumerate(t["carriages"]):
+            inner = []
+            for pr in car:
+                m = t["members"].get(str(pr)) or {}
+                kind = m.get("outcome", "waiting")
+                inner.append('<span class="car m-%s%s" title="%s%s">%s%s'
+                             '<span class="vh"> (%s)</span></span>' % (
+                                 kind, " top" if pr == top_pr else "",
+                                 esc(m.get("why")),
+                                 " at %s" % esc(m["at"]) if m.get("at")
+                                 else "", pr_link(data, pr),
+                                 pri_html(data, pr), esc(kind)))
+            van = top_pr in car
+            boxes.append('<span class="carriage%s" title="%s">%s%s</span>'
+                         % (" van" if van else "",
+                            "the guard's van, carriage %d" % (c + 1)
+                            if van else "carriage %d: %s" % (
+                                c + 1, ", ".join("#%d" % p for p in car)),
+                            "".join(inner),
+                            '<i class="tail" aria-hidden="true"></i>'
+                            if van else ""))
+        cls, says, gone = recent_engine(data, t)
+        tops = t.get("tops") or []
+        last = tops[-1] if tops else None
+        top = ""
+        if last:
+            top = " · top run %s%s%s" % (
+                esc(last["res"]), " after %s" % duration_text(
+                    last["ran"] // 60) if last.get("ran") else "",
+                ", after %s left the train" % ", ".join(
+                    "#%d" % n for n in last["spent"])
+                if last.get("spent") else "")
+        n, c = len(t["prs"]), len(t["carriages"])
+        rows.append(
+            '<div class="rtrain %s%s"><p class="lab"><span class="ob o-%s">'
+            "%s</span> cut %s · %d PR%s in %d carriage%s · %s%s%s · %s</p>"
+            '<div class="cars">%s%s%s</div></div>' % (cls,
+                " gone" if gone else "",
+                t["outcome"].replace(" ", "-"), esc(t["outcome"]),
+                esc(t["cut"]), n, "" if n == 1 else "s", c,
+                "" if c == 1 else "s", duration_text(t["minutes"]),
+                " to %s" % esc(t["end"][11:]) if t.get("end") else
+                " so far", top, esc(t["why"]), engine_svg(cls, says),
+                '<i class="coupling" aria-hidden="true"></i>',
+                '<i class="coupling" aria-hidden="true"></i>'.join(boxes)))
+    key = '<div class="key">%s%s</div>' % ("".join(
+        '<span><span class="ob o-%s">%s</span></span>'
+        % (o.replace(" ", "-"), esc(o)) for o in TRAIN_OUTCOMES), "".join(
+        '<span><span class="car m-%s lg">#</span>%s</span>' % (k, esc(w))
+        for k, w in MEMBER_SAYS))
+    return ("<section><h2>Recent trains</h2>%s%s<p class=\"note\">The "
+            "last %d trains the Merger cut, newest first, from "
+            "merger.jsonl: each record's <i>trains</i> (a train that is "
+            "what is left of one before goes on as it; any other was cut "
+            "that tick, and every one when the default branch moved), its "
+            "MERGE decisions (<i>train</i>: the train's own merge) and "
+            "hand-backs (<i>suspect</i>: the culprit a red train's search "
+            "found), and the build check's runs of the tops. A member that "
+            "boards a train cut later was re-cut; one that drops out of "
+            "the trains otherwise left (the Merger's TRAIN-LEFT, else its "
+            "hold, says why): it is never the train's red. A top run that "
+            "a member left during judges a tree no longer predicted, and "
+            "doesn't make the train red. Hover a "
+            "member for what became of it. The time is from the cut to "
+            "the train's last member leaving it.</p></section>"
+            % ("".join(rows), key, len(recent)))
+
+
+def quick_title(train, pr):
+    """designs/0055: a carriage's title's note of its pull request's two
+    contexts, quick on its head and full on the train's top; nothing
+    without tiers."""
+    quick = train.get("quick")
+    if quick is None:
+        return ""
+    return esc("; quick check on its head: %s; full check on the "
+               "train's top: %s" % (quick.get(pr) or "none yet",
+                                    train.get("state")))
+
+
+def window_note(data):
+    """designs/0056 item 4: the length new trains are cut at, when
+    merge.test_ahead.window sets one (ahead.json's `window`)."""
+    window = data.get("window")
+    if not isinstance(window, int) or isinstance(window, bool):
+        return ""
+    return (" New trains are cut at %d (merge.test_ahead.window: it halves "
+            "when a member leaves a started train or a top is red, and "
+            "grows when a train merges whole)." % window)
+
+
+def trains_html(data):
+    trains = data.get("trains") or []
+    if not trains:
+        return ("<section><h2>Trains now</h2><p class=\"note\">No train: "
+                "the Merger is testing nothing ahead.</p></section>")
+    rows = []
+    for n, t in enumerate(trains):
+        carriages = t.get("carriages") or [[pr] for pr in t["prs"]]
+        top_pr = t["prs"][-1]
+        boxes = []
+        for c, car in enumerate(carriages):
+            van = top_pr in car and t["train"] is not None
+            inner = "".join(
+                '<span class="car%s" title="%s">%s%s</span>' % (
+                    " top" if pr == top_pr and t["train"] is not None
+                    else "",
+                    ("the top, %s, is tested for the whole train"
+                     % esc(t["top"]) if pr == top_pr and t["train"]
+                     is not None else "carriage %d of %d"
+                     % (c + 1, len(carriages)))
+                    + quick_title(t, pr),
+                    pr_link(data, pr), pri_html(data, pr)) for pr in car)
+            boxes.append('<span class="carriage%s" title="%s">%s%s</span>'
+                         % (" van" if van else "",
+                            "the guard's van, carriage %d" % (c + 1)
+                            if van else "carriage %d: %s" % (
+                                c + 1, ", ".join("#%d" % p for p in car)),
+                            inner, '<i class="tail" aria-hidden="true"></i>'
+                            if van else ""))
+        couple = '<i class="coupling" aria-hidden="true"></i>'
+        count = "%d PR%s in %d carriage%s" % (
+            len(t["prs"]), "" if len(t["prs"]) == 1 else "s",
+            len(carriages), "" if len(carriages) == 1 else "s")
+        if t["train"] is None:
+            rows.append('<div class="train t-wait siding"><p class="lab">'
+                        "Next in the queue, predicted but in no train yet "
+                        '· %s</p><div class="cars">%s</div></div>'
+                        % (count, couple.join(boxes)))
+            continue
+        cls = train_class(t["state"])
+        label = "%s · %s · %s%s · top %s%s" % (
+            "Train %d (merging next)" % t["train"] if n == 0 else
+            "Spare train %d (urgent PRs, in a free slot)" % t["train"]
+            if t.get("spare") else
+            "Train %d" % t["train"], count, esc(t["state"]),
+            " since %s" % esc(t["since"]) if t.get("since") else "",
+            esc(t["top"]),
+            ' · <span class="urgent">cut for urgent PRs</span>'
+            if t.get("urgent") else "")
+        rows.append('<div class="train %s"><p class="lab">%s</p>'
+                    '<div class="cars">%s%s%s</div></div>'
+                    % (cls, label, engine_svg(cls), couple,
+                       couple.join(boxes)))
+    return ("<section><h2>Trains now</h2>%s%s<p class=\"note\">From "
+            "ahead.json at %s. Each train leaves engine first and merges "
+            "front to back once its top (the double border, in the guard's "
+            "van at the back), tested with every pull request before it, "
+            "is green. The spare train, when there is one, is last: urgent "
+            "pull requests that found every train full, cut on the last "
+            "train's top; its top runs only in a free slot "
+            "(merge.test_ahead.urgent_spare). "
+            "A carriage is a pull request with the stacked "
+            "layers that board with it (ahead.json's <i>carriage</i>, or "
+            "a layer held as stacked on the one before it). Priority: "
+            "<b>!!</b> urgent, carrying the urgent label (read from GitHub "
+            "with --github; otherwise inferred, as one the Merger cut a "
+            "train for, ahead.json's <i>urgent_cut</i>, that fixes nothing "
+            "red); <b>!</b> elevated, a fix of a red nightly "
+            "(forge-nightly's file) or default branch (the build check's "
+            "state.json), or the holder of right of way (the last Merger "
+            "record).%s</p></section>"
+            % ("".join(rows), train_legend(), esc(data.get("ahead_at")),
+               window_note(data)))
+
+
+def stack_items(data, node):
+    inner = "".join(stack_items(data, k) for k in node["layers"])
+    note = ""
+    if node.get("note"):
+        note = ' <span class="%s">%s</span>' % (
+            "urgent" if node.get("state") == "conflict" else "note",
+            esc(node["note"]))
+    return "<li>%s%s%s%s%s</li>" % (
+        dot_html(node.get("status"), node.get("why")),
+        pr_link(data, node["pr"]), pri_html(data, node["pr"]), note,
+        "<ul>%s</ul>" % inner if inner else "")
+
+
+def singles_html(data):
+    """One line of the candidates in no stack, each with its dot."""
+    singles = data.get("singles") or []
+    if not singles:
+        return ""
+    return ('<p class="singles"><b>Not stacked</b> (%d): %s</p>'
+            % (len(singles), " ".join(
+                '<span class="one">%s%s%s</span>' % (
+                    dot_html(o.get("status"), o.get("why")),
+                    pr_link(data, o["pr"]), pri_html(data, o["pr"]))
+                for o in singles)))
+
+
+def queue_html(data):
+    """The build check's queue now, in the order it starts heads."""
+    q = data.get("check_queue")
+    if not q:
+        return ""
+
+    def who(i):
+        return "default branch" if not i["pr"] else pr_link(data, i["pr"])
+
+    def waited(i):
+        return minutes_text(i["waited"]) if i.get("waited") is not None \
+            else "-"
+
+    def notes(i):
+        bits = []
+        if i.get("approved"):
+            bits.append("approved")
+        if i.get("urgent"):
+            bits.append("urgent")
+        if i.get("scoped"):
+            bits.append("slow steps: " + ", ".join(i["scoped"]))
+        return esc("; ".join(bits))
+    tiered = data.get("tiered")
+
+    def contexts(i):
+        # designs/0055: quick on the head, full on its train.
+        return esc("quick %s · full %s" % (i.get("quick") or "-",
+                                           i.get("full") or "-"))
+    rows = [[str(n), who(i), esc(i["sha"]), waited(i)]
+            + ([contexts(i)] if tiered else []) + [notes(i)]
+            for n, i in enumerate(q.get("queue") or [], 1)]
+    running = ", ".join("%s (%s)" % (who(i), esc(i["sha"]))
+                        for i in q.get("running") or []) or "none"
+    held = "".join("<li>%s %s: %s</li>" % (who(i), esc(i["sha"]),
+                                          esc(i.get("held")))
+                   for i in q.get("held") or [])
+    gone = ", ".join(who(i) for i in q.get("given_up") or [])
+    return ("<section><h2>Build check queue</h2><p class=\"now\">"
+            "<b>%d</b> heads waiting, <b>%d</b> running: %s.</p>%s%s%s"
+            "<p class=\"note\">From pr-check/state.json at %s, in %s: "
+            "the next free slot takes the first that isn't running. The "
+            "Merger's predictions (train tops) and the default branch's "
+            "runs aren't pull requests' heads and often go first, so a "
+            "slot can go to one of them instead. <i>Waited</i> is since "
+            "this head was queued. A head pushed over leaves the queue, "
+            "and its new head joins at the back.</p></section>"
+            % (len(rows), len(q.get("running") or []), running,
+               table(["#", "pull request", "head", "waited"]
+                     + (["checks"] if tiered else []) + ["notes"], rows)
+               if rows else "<p class=\"note\">Nothing waiting.</p>",
+               "<details><summary>Held (%d)</summary><ul>%s</ul></details>"
+               % (len(q.get("held") or []), held) if held else "",
+               "<p class=\"note\">Given up on: %s</p>" % gone if gone
+               else "", esc(q.get("at")), esc(q.get("ordered_by"))))
+
+
+def stacks_html(data):
+    stacks = data.get("stacks") or []
+    if not stacks:
+        return ("<section><h2>Stacks now</h2><p class=\"note\">No stacked "
+                "pull request is waiting.</p>%s</section>" % singles_html(data))
+    layers = sum(t["count"] for t in stacks)
+    parts = []
+    for t in stacks:
+        parts.append(
+            '<details class="stk"%s><summary>%s: %d layer%s, %d deep · '
+            "%s</summary><ul class=\"stack\">%s</ul></details>"
+            % (" open" if t["count"] >= 3 else "", pr_link(data, t["pr"]),
+               t["count"], "" if t["count"] == 1 else "s", t["depth"],
+               esc(t["root_where"]), stack_items(data, t)))
+    key = '<div class="key">%s%s</div>' % ("".join(
+        "<span>%s%s</span>" % (dot_html(c, None), esc(DOT_SAYS[c]))
+        for c in (GREEN, ORANGE, RED)), pri_legend())
+    return ("<section><h2>Stacks now</h2><p class=\"now\"><b>%d</b> "
+            "layers in <b>%d</b> stacks.</p>%s%s%s<p class=\"note\">Each "
+            "tree is rooted at the stack's base, the pull request on the "
+            "default branch; every layer above it waits (held as "
+            "<i>stacked on #N</i>) until the one below merges, so where "
+            "the base waits is where the whole stack waits. Stacks are "
+            "read from each pull request's commits; a layer built on an "
+            "older head of the one below says so: <i>behind, merges "
+            "cleanly</i> (the Merger brings it up to date) or, in red, "
+            "what conflicts (back with its author). Each dot is "
+            "the Merger's last record first, then the build check; hover "
+            "it for why. <b>Green</b>, can merge: in a green train, in "
+            "the Merger's queue (eligible), merged, or a layer held only "
+            "as stacked whose own check last said green. <b>Orange</b>, "
+            "testing underway: in a train testing or waiting for a slot, "
+            "its own check running or not yet run while only stacked, a "
+            "queued one whose check is running, or held for a check "
+            "still pending. <b>Red</b>, cannot merge: in a red train, "
+            "handed back, held for anything else (a conflict, a review "
+            "after the approval, Blocked-by, a draft, a label, a red "
+            "check), its own check red, or not a candidate at all (not "
+            "approved or not open). The own check is the last one the "
+            "build check ran for the pull request, which a push since "
+            "may have made stale. Priority marks as in the trains. "
+            "<b>Not stacked</b>: the other candidates, in the Merger's "
+            "queue order, then those it holds.</p></section>"
+            % (layers, len(stacks), "".join(parts), singles_html(data),
+               key))
+
+
+def page(data):
+    w = data["windows"]
+    names = [k for k, _ in WINDOWS] + [BASELINE[0]]
+    head = [""] + ["last %s" % k for k in names[:-1]] + ["7 days"]
+    snap = data["now"]
+    out = ['<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
+           '<meta name="viewport" content="width=device-width,'
+           'initial-scale=1"><title>Merge flow: %s</title><style>%s</style>'
+           '</head><body><main>' % (esc(data["project"]), css_vars())]
+    out.append("<h1>Merge flow: %s</h1><p class=\"sub\">Written %s from "
+               "the records to %s. The 7-day column covers %s h.</p>"
+               % (esc(data["project"]), esc(data["generated"]),
+                  esc(snap.get("at")), num(w[BASELINE[0]]["hours"], 0)))
+    graphs = data.get("graph_hours") or []
+    out.append(glance(w, names, head))
+    # 1. States.
+    rows = []
+    for state in STATES:
+        rows.append(['<i class="sw" style="background:%s"></i> %s'
+                     % (state_var(state), esc(state))] + [
+            "%.0f min" % w[k]["states"][state] for k in names[:-1]] + [
+            "%.0f min/h" % per_hour(w[names[-1]], w[names[-1]]["states"]
+                                    [state])])
+    rows.append(["share"] + [share_bar(w[k]["states"]) for k in names])
+    out.append("<section><h2>1. Why so few merges</h2>%s%s%s"
+               '<p class="note">Minutes in each state, each hour (UTC). '
+               "Each Merger tick is put in one state; the time to the next "
+               "tick counts to it. %s</p></section>"
+               % (hourly_svg(data["hours"]), key_html(), table(head, rows),
+                  " ".join("<b>%s</b>: %s." % (esc(s), esc(WHAT[s]))
+                           for s in STATES)))
+    # 2. Flow.
+    def hourly_rate(label, count):
+        """A row of a count per hour, the count itself in a tooltip."""
+        cells = []
+        for k in names:
+            n = count(w[k])
+            cells.append('<span title="%s in %s h">%s /h</span>' % (
+                esc(n), num(w[k]["hours"], 1),
+                num(ratio(n, w[k]["hours"], 1))))
+        return [label] + cells
+    rows = [hourly_rate("merges", lambda f: f["merges"]),
+            hourly_rate("arrivals (first run of a pull request)",
+                        lambda f: f["arrivals"]),
+            hourly_rate("approvals (first listed by the Merger)",
+                        lambda f: f["approvals"]),
+            hourly_rate("build-check runs started",
+                        lambda f: f["runs_total"]),
+            hourly_rate("hand-backs told", lambda f: f["hand_backs"]["told"]),
+            hourly_rate("batch re-cuts", lambda f: f["recuts"]),
+            ["eligible, mean"] + [num(w[k]["eligible_mean"]) for k in names],
+            ["held, mean"] + [num(w[k]["held_mean"]) for k in names]]
+    where = [["in the batch", ", ".join("#%d" % p for p in snap.get(
+        "batch", [])) or "-"],
+        ["in later batches", ", ".join("#%d" % p for p in snap.get(
+            "later", [])) or "-"],
+        ["queued, not yet in a batch", ", ".join("#%d" % p for p in snap.get(
+            "queued", [])) or "-"],
+        ["back with the author", ", ".join(
+            "#%d%s" % (p, " (%s)" % snap["handed_back_causes"][p]
+                       if p in snap.get("handed_back_causes", {}) else "")
+            for p in snap.get("handed_back", [])) or "-"]]
+    for kind, prs in sorted(snap.get("held", {}).items()):
+        stood = snap.get("held_minutes", {}).get(kind)
+        where.append(["held: %s%s" % (
+            kind, "" if stood is None else " (median %d min)" % stood),
+            ", ".join("#%d" % p for p in prs)])
+    out.append("<section><h2>2. Flow</h2>%s<p class=\"note\">Counts are "
+               "per hour in every window; hover one for the count itself. "
+               "Means are means over the Merger's ticks.</p>%s"
+               "<h2 style=\"margin-top:12px\">"
+               "Waiting now (%s, %s)</h2>%s</section>"
+               % (table(head, rows), flow_graphs(graphs),
+                  esc(snap.get("at")),
+                  esc(snap.get("state")),
+                  table(["where", "pull requests"],
+                        [[esc(a), esc(b)] for a, b in where])))
+    out.append(recent_html(data))
+    out.append(trains_html(data))
+    out.append(queue_html(data))
+    out.append(stacks_html(data))
+    # 3. Efficiency.
+
+    def slots(f):
+        s = f["merge_slots"]["sizes"]
+        return "%s / %s / %s" % (s["1"], s["2-3"], s["4+"])
+
+    def tops(f):
+        t = f["green_batch_tops"]
+        return "%d: %d all, %d part, %d none" % (
+            t["green"], t["all"], t["part"], t["none"])
+    rows = [["(a) runs per merged pull request, mean"]
+            + [num(w[k]["runs_per_merged_pr"]["mean"], 2) for k in names],
+            ["(a) of them head runs / batch runs"]
+            + ["%s / %s" % (num(w[k]["runs_per_merged_pr"]["heads_mean"], 2),
+                            num(w[k]["runs_per_merged_pr"]["batches_mean"],
+                                2)) for k in names],
+            ["(a) median / p90"]
+            + ["%s / %s" % (num(w[k]["runs_per_merged_pr"]["median"]),
+                            num(w[k]["runs_per_merged_pr"]["p90"]))
+               for k in names],
+            ["(b) runs per merge"]
+            + [num(w[k]["runs_per_merge"], 2) for k in names],
+            ["pull requests per merge slot"]
+            + [num(w[k]["merge_slots"]["prs_per_slot"], 2) for k in names],
+            ["slots of 1 / 2-3 / 4+"] + [slots(w[k]) for k in names],
+            ["green batch tops"] + [tops(w[k]) for k in names],
+            ["pull requests per green batch top or train"]
+            + [num(w[k]["prs_per_green_top"], 2) for k in names]]
+    out.append("<section><h2>3. Efficiency</h2>%s<p class=\"note\">(a) counts"
+               " a pull request's head runs and the batch runs it was a "
+               "member of, from its first push to its merge. (b) counts every"
+               " run started in the window: heads, predictions and main. A "
+               "merge slot is the green run a merge rested on.</p>%s"
+               "</section>" % (table(head, rows), efficiency_graphs(graphs)))
+    # 4. Rework.
+    causes = sorted({c for k in names for c in
+                     w[k]["hand_backs"]["per_merge_by_cause"]})
+    rows = [["hand-backs told, all pull requests, &divide; merges"]
+            + [num(w[k]["hand_backs"]["per_merge"], 2) for k in names]]
+    for cause in causes:
+        rows.append(["&nbsp;&nbsp;%s" % esc(cause)] + [num(
+            w[k]["hand_backs"]["per_merge_by_cause"].get(cause), 2)
+            for k in names])
+    rows.append(["repeats for the same head"] + [
+        "%d of %d" % (w[k]["hand_backs"]["repeats_total"],
+                      w[k]["hand_backs"]["told"]) for k in names])
+    rows.append(["head checks: green / red(merge) / other red"] + [
+        "%d / %d / %d" % (w[k]["head_checks"].get("green", 0),
+                          w[k]["head_checks"].get("red(merge)", 0),
+                          w[k]["head_checks"].get("red", 0))
+        for k in names])
+    rows.append(["batch tops: green / red"] + [
+        "%d / %d" % (w[k].get("batch_checks", {}).get("green", 0),
+                     w[k].get("batch_checks", {}).get("red", 0))
+        for k in names])
+    out.append("<section><h2>4. Rework</h2>%s<p class=\"note\">The first "
+               "row counts the hand-backs told to every pull request, "
+               "merged or not, and divides them by the merges: it is not "
+               "how often one merged pull request was handed back. A "
+               "repeat is a hand-back told again for a head already "
+               "handed back. red(merge) is a head that conflicts with the "
+               "default branch. A batch top is the Merger's prediction "
+               "of several pull requests together; its red is not any "
+               "one head's red.</p></section>" % table(head, rows))
+    # 5. Latency.
+
+    def lat(f, key):
+        got = f["approval_to_merge"].get(key)
+        if not got or not got["n"]:
+            return "-"
+        return "%s / %s (%d)" % (minutes_text(got["median"]),
+                                 minutes_text(got["p90"]), got["n"])
+    rows = [["first approval to merge, median / p90 (local)"]
+            + [lat(w[k], "local_minutes") for k in names]]
+    if "github_minutes" in w["24h"]["approval_to_merge"]:
+        rows.append(["the same, from GitHub's first approval"]
+                    + [lat(w[k], "github_minutes") for k in names])
+    out.append("<section><h2>5. Latency</h2>%s<p class=\"note\">Locally, "
+               "the first approval is the first Merger tick that listed the "
+               "pull request as queued or held. The graph uses GitHub's "
+               "first approval where it has it.</p>%s</section>"
+               % (table(head, rows), latency_graphs(graphs)))
+    # 6. Capacity.
+    cats = sorted({c for k in names for c in w[k]["slot_hours"]},
+                  key=lambda c: -w[BASELINE[0]]["slot_hours"].get(c, 0))
+    rows = []
+    for cat in cats:
+        rows.append([esc(cat)] + ["%.1f" % w[k]["slot_hours"].get(cat, 0)
+                                  for k in names])
+    rows.append(["used of available"] + [
+        "%.1f of %.1f" % (w[k]["slot_hours_used"],
+                          w[k]["slot_hours_available"]) for k in names])
+    rows.append(["CPU the build check used, CPUs busy on average"] + [
+        cpu_text(w[k].get("cpu")) for k in names])
+    rows.append(["CPU per head run, median"] + [
+        "%s CPU-s" % num((w[k].get("cpu") or {}).get("head_cpu_median"), 0)
+        for k in names])
+    rows.append(["head wait for a slot, median"] + [
+        num(w[k]["head_wait_seconds"]["median"], 0) + " s" for k in names])
+    rows.append(["run time, median"] + [
+        num(w[k]["run_seconds"]["median"], 0) + " s" for k in names])
+    for kind, what in (("head", "head runs"), ("batch", "batch runs")):
+        rows.append(["run time of %s, mean / median" % what] + [
+            "%s / %s s" % (num(got.get("mean"), 0), num(got.get("median"), 0))
+            for got in ((w[k].get("run_seconds_by_kind") or {}).get(kind, {})
+                        for k in names)])
+    busy = []
+    for name, got in w["6h"]["busy"].items():
+        week = w[BASELINE[0]]["busy"].get(name, {}).get("busy")
+        busy.append(["%s%s" % (esc(name), " (reviewer)" if got["reviewer"]
+                               else ""),
+                     '<div class="hbar"><i style="width:%.0f%%"></i></div>'
+                     % (100 * got["busy"]),
+                     "%.0f%%" % (100 * got["busy"]),
+                     "-" if week is None else "%.0f%%" % (100 * week)])
+    out.append("<section><h2>6. Capacity</h2>%s<p class=\"note\">Slot-hours"
+               " of the runs started in the window; %d slots.</p>"
+               "<h2 style=\"margin-top:12px\">Busy, last 6 h</h2>%s"
+               "<p class=\"note\">Busy is the share of the time an agent was "
+               "listed that she was busy, not idle or in a shell.</p>"
+               "<h2 style=\"margin-top:12px\">CPU used by the build check, last 7 days</h2>%s"
+               "<p class=\"note\">The CPU-seconds the build check's runs "
+               "took (pr-check/state.json's step_cpu), each counted where "
+               "it started, over the time, as CPUs busy on average, against "
+               "the host's physical cores and logical CPUs. It counts merging's "
+               "runs (predictions, the default branch) but not what else the "
+               "host runs. It is what was used, not what was wanted: heads "
+               "still queued wanted more. Near the core count the host is "
+               "full: two threads of a core share it, so every run slows and "
+               "fewer finish, and more slots only queue. Rising CPU per head "
+               "run (CPU-seconds) is the work growing.</p>"
+               "<h2 style=\"margin-top:12px\">Build time, last 7 days</h2>%s"
+               "</section>"
+               % (table(head[:1] + head[1:], rows), w["24h"]["slots"],
+                  table(["agent", "", "6 h", "7 d"], busy) if busy
+                  else "<p>No presence records.</p>",
+                  cpu_days_html(data.get("cpu_days") or []),
+                  build_graphs(data.get("build_times") or [])))
+    # 7. Policy.
+    row = snap.get("right_of_way") or {}
+    rows = [["right of way held, share of ticks"] + [
+        "-" if w[k]["right_of_way_share"] is None else
+        "%.0f%%" % (100 * w[k]["right_of_way_share"]) for k in names],
+        ["overdue, mean"] + [num(w[k]["overdue_mean"]) for k in names],
+        ["batch re-cuts an hour"] + [num(w[k]["recuts_per_hour"])
+                                     for k in names],
+        ["re-cuts of a started batch or train, by cause"] + [esc(", ".join(
+            "%s %d" % kv for kv in w[k]["recuts_by_cause"].items()) or "-")
+            for k in names]]
+    if any(w[k]["recuts_avoided"] or w[k]["dry_train_changes"]
+           for k in names):
+        rows += [["trains dry run: batch re-cuts a train would not have "
+                  "made"] + [num(w[k]["recuts_avoided"]) for k in names],
+                 ["trains dry run: train changes"] + [esc(", ".join(
+                     "%s %d" % kv for kv in w[k]["dry_train_changes"]
+                     .items()) or "-") for k in names]]
+    out.append("<section><h2>7. Policy</h2><p class=\"now\">Right of way "
+               "now: <b>%s</b>%s. Overdue now: <b>%d</b>.</p>%s</section>"
+               % ("#%d" % row["pr"] if row.get("pr") else "nobody",
+                  " since %s" % esc(row["since"]) if row.get("since") else "",
+                  snap.get("overdue", 0), table(head, rows)))
+    out.append('<p class="note">forge-flow, agent-forge (designs/0045). '
+               "Every number is in flow.json.</p></main></body></html>")
+    return "".join(out)
+
+
+# ---------------------------------------------------------------- main
+
+def write(path, text):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as handle:
+        handle.write(text)
+    os.replace(tmp, path)
+
+
+def compute(flow, project_name, repo=None, recent=RECENT_TRAINS):
+    windows = {k: flow.figures(flow.now - span, flow.now)
+               for k, span in WINDOWS}
+    start = flow.now - BASELINE[1]
+    if flow.records:
+        start = max(start, flow.records[0]["_t"])
+    windows[BASELINE[0]] = flow.figures(start, flow.now)
+    return {"project": project_name, "generated": stamp(flow.now),
+            "windows": windows, "hours": flow.hourly(), "now":
+            flow.snapshot(), "graph_hours": flow.graph_hours(),
+            "build_times": flow.build_times(), "cpu_days": flow.cpu_days(), "stacks": flow.stacks(),
+            "singles": flow.singles(),
+            "trains": flow.trains(), "ahead_at": flow.ahead.get("at"),
+            "window": flow.ahead.get("window"),
+            "recent_trains": flow.recent_trains(recent),
+            "priority": flow.priorities(),
+            "check_queue": flow.queue,
+            "tiered": flow.tiered,
+            "repo": repo}
+
+
+def flow_numbers(data, now):
+    """flow.json's figures as the numbers-only file's names (#621):
+    counts and rates only, never a title, label or reason."""
+    got = {"generated": int(now.timestamp())}
+    for window in numbers.FLOW_WINDOWS:
+        fig = data["windows"].get(window) or {}
+        for name in numbers.FLOW_WINDOW_FIGURES:
+            got["%s_%s" % (name, window)] = fig.get(name)
+    snap = data.get("now") or {}
+    for name in ("batch", "later", "queued", "handed_back"):
+        if name in snap:
+            got["now_" + name] = len(snap[name] or [])
+    if "held" in snap:
+        got["now_held"] = sum(len(v) for v in (snap["held"] or {}).values())
+    if "overdue" in snap:
+        got["now_overdue"] = snap["overdue"]
+    if "searching" in snap:
+        got["now_searching"] = int(bool(snap["searching"]))
+    return {k: v if numbers.is_number(v) else None for k, v in got.items()}
+
+
+def main(argv=None, out=print, err=None, environ=None, now=None,
+         call=github.api_call, token=None):
+    err = err or (lambda line: print(line, file=sys.stderr))
+    environ = os.environ if environ is None else environ
+    parser = argparse.ArgumentParser(prog=PROG,
+                                     description=__doc__.splitlines()[0])
+    parser.add_argument("--state-dir", help="the project's state directory "
+                        "(default from the configuration)")
+    parser.add_argument("--out", required=True,
+                        help="where index.html, flow.json and "
+                        "flow-history.jsonl go")
+    parser.add_argument("--now", help="read the records as at this time "
+                        "(UTC; default now)")
+    parser.add_argument("--recent-trains", type=int, default=RECENT_TRAINS,
+                        metavar="N", help="how many of the last trains "
+                        "\"Recent trains\" tells of (default %(default)s)")
+    parser.add_argument("--github", action="store_true",
+                        help="also ask GitHub for each merged pull "
+                        "request's first approval")
+    parser.add_argument("--checkout", default=environ.get(
+        "FORGE_CRON_CHECKOUT"), help="where the configuration is found "
+        "(default $FORGE_CRON_CHECKOUT, else the current directory)")
+    parser.add_argument("--numbers-out", nargs="?", const="", metavar="FILE",
+                        help="also write the numbers-only file (#621); "
+                        "with no FILE, at <state dir>/flow/numbers.json")
+    args = parser.parse_args(argv)
+    project = None
+    try:
+        project = config.load(None, environ, cwd=os.path.expanduser(
+            args.checkout) if args.checkout else None)
+    except config.ConfigError as error:
+        if not args.state_dir or args.github:
+            err("NO-CONFIG: %s" % error)
+            return 2
+    state_dir = args.state_dir or os.path.dirname(locks.state_dir(
+        project.name, "merger", environ, create=False))
+    now = parse_time(args.now) if args.now else (
+        now or datetime.datetime.now(datetime.timezone.utc))
+    slots, helper_slots, reviewers, name = None, {}, set(), os.path.basename(
+        os.path.normpath(state_dir))
+    if project is not None:
+        name = project.name
+        checks = project.section("checks")
+        slots = checks.get("slots")
+        hosts = (checks.get("helpers") or {}).get("hosts") or {}
+        helper_slots = {h: v["slots"] for h, v in hosts.items()
+                        if isinstance(v, dict)
+                        and isinstance(v.get("slots"), int)}
+        agents = set(project.reviewers())
+        reviewers = {s for s, a in project.by_session().items()
+                     if a in agents} | agents
+    os.makedirs(args.out, exist_ok=True)
+    cache_path = os.path.join(args.out, "approvals.json")
+    approvals = load_json(cache_path, {}) if args.github else {}
+    flow = Flow(state_dir, now, slots, reviewers, approvals,
+                helper_slots=helper_slots)
+    if not flow.records and not flow.runs:
+        err("NO-RECORDS: nothing in %s" % state_dir)
+        return 2
+    if args.github:
+        wanted = [m["pr"] for m in flow.merges
+                  if m["t"] >= now - BASELINE[1]]
+        try:
+            token = token or github.read_token(project, environ)
+            first_approvals(token, project.repo, wanted, approvals, call)
+            write(cache_path, json.dumps(approvals, sort_keys=True))
+        except (RuntimeError, github.MintError, OSError) as error:
+            err("%s: GitHub's approvals left out: %s" % (PROG, error))
+        label = project.section("labels").get("urgent")
+        if label:
+            try:
+                token = token or github.read_token(project, environ)
+                flow.labelled = labelled_open(token, project.repo, label,
+                                              call)
+            except (RuntimeError, github.MintError, OSError) as error:
+                err("%s: urgent labels inferred, not read: %s"
+                    % (PROG, error))
+    trains = flow.trains()
+    flow.queue = with_contexts(covered_by_trains(check_queue(
+        state_dir, now, project, os.path.expanduser(args.checkout)
+        if args.checkout else None), trains), flow, trains)
+    data = compute(flow, name, project.repo if project else None,
+                   args.recent_trains)
+    write(os.path.join(args.out, "flow.json"),
+          json.dumps(data, indent=1, sort_keys=True))
+    write(os.path.join(args.out, "index.html"), page(data))
+    added = append_history(flow, os.path.join(args.out,
+                                              "flow-history.jsonl"))
+    if args.numbers_out is not None:
+        target = args.numbers_out or numbers.path(state_dir, "flow")
+        try:
+            numbers.write(target, flow_numbers(data, now),
+                          numbers.FLOW_FIELDS)
+        except (numbers.NumbersError, OSError) as error:
+            err("NUMBERS: %s not written: %s" % (target, error))
+            return 1
+    out("%s: wrote %s (%s; %d merges in the last hour; %d history lines)"
+        % (PROG, args.out, data["now"].get("state"),
+           data["windows"]["1h"]["merges"], added))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

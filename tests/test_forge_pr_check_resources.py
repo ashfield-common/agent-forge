@@ -6,6 +6,7 @@ slot's build caches."""
 import datetime
 import os
 import pathlib
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -38,11 +39,96 @@ class CheckCpus(unittest.TestCase):
                 mock.patch.object(pc, "online_cpus", lambda: 20):
             self.assertEqual(pc.check_cpus(), 5)
 
+    def test_shared_between_the_busy_slots_only(self):
+        # Six slots and the lane on 32 CPUs: 4 each when all are busy.
+        with mock.patch.object(pc, "FAST_LANE_S", 60):
+            self.assertEqual(pc.check_cpus(online=32, slots=6, busy=7), 4)
+            self.assertEqual(pc.check_cpus(online=32, slots=6, busy=1), 32)
+            self.assertEqual(pc.check_cpus(online=32, slots=6, busy=2), 16)
+            self.assertEqual(pc.check_cpus(online=32, slots=6, busy=3), 10)
+            # Never below the all-slots share, whatever is counted.
+            self.assertEqual(pc.check_cpus(online=32, slots=6, busy=9), 4)
+            self.assertEqual(pc.check_cpus(online=32, slots=6, busy=0), 32)
+
     def test_every_step_gets_it_unless_the_host_set_it(self):
-        with mock.patch.object(pc, "online_cpus", lambda: 8):
-            self.assertEqual(pc.step_env("/s", {})["CHECK_CPUS"], "4")
-            self.assertEqual(
-                pc.step_env("/s", {"CHECK_CPUS": "3"})["CHECK_CPUS"], "3")
+        with tempfile.TemporaryDirectory() as state, \
+                mock.patch.object(pc, "online_cpus", lambda: 8), \
+                mock.patch.dict("os.environ", {"FORGE_PR_CHECK_SLOTS": "4"}):
+            mine = pc.locks.try_lock(pc.lock_path(state, 2), "7 abc")
+            self.addCleanup(mine.close)
+            # Alone, the run gets the host.
+            self.assertEqual(pc.step_env(state, {}, slot=2)["CHECK_CPUS"],
+                             "8")
+            other = pc.locks.try_lock(pc.lock_path(state, 4), "8 def")
+            self.addCleanup(other.close)
+            self.assertEqual(pc.busy_slots(state), 2)
+            self.assertEqual(pc.step_env(state, {}, slot=2)["CHECK_CPUS"],
+                             "4")
+            self.assertEqual(pc.step_env(
+                state, {"CHECK_CPUS": "3"}, slot=2)["CHECK_CPUS"], "3")
+
+    def test_the_lane_counts_when_it_runs(self):
+        with tempfile.TemporaryDirectory() as state, \
+                mock.patch.object(pc, "FAST_LANE_S", 60):
+            held = [pc.locks.try_lock(pc.lock_path(state, slot), "x")
+                    for slot in (1, pc.LANE)]
+            for handle in held:
+                self.addCleanup(handle.close)
+            self.assertEqual(pc.busy_slots(state, slots=2), 2)
+            self.assertEqual(pc.busy_slots(state, slots=1), 2)
+
+    def cgroups(self, *quotas):
+        """A cgroup tree with `quotas` from the root down, and this
+        process in the last; (root, proc file)."""
+        top = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, top)
+        root = os.path.join(top, "cg")
+        folder, path = root, ""
+        for depth, quota in enumerate(quotas):
+            os.makedirs(folder, exist_ok=True)
+            if quota is not None:
+                with open(os.path.join(folder, "cpu.max"), "w") as f:
+                    f.write(quota + "\n")
+            if depth < len(quotas) - 1:
+                folder = os.path.join(folder, "d%d" % depth)
+                path += "/d%d" % depth
+        proc = os.path.join(top, "proc")
+        with open(proc, "w") as f:
+            f.write("0::%s\n" % (path or "/"))
+        return root, proc
+
+    def test_cgroup_cpus_rounds_a_quota_up(self):
+        root, proc = self.cgroups("1050000 100000")
+        self.assertEqual(pc.cgroup_cpus(root, proc), 11)
+
+    def test_cgroup_cpus_takes_the_tightest_above_this_process(self):
+        root, proc = self.cgroups("1000000 100000", "max 100000",
+                                  "2000000 100000")
+        self.assertEqual(pc.cgroup_cpus(root, proc), 10)
+
+    def test_cgroup_cpus_is_none_with_no_quota(self):
+        self.assertIsNone(pc.cgroup_cpus(*self.cgroups("max 100000", None)))
+
+    def test_cgroup_cpus_is_none_with_no_cgroup_v2(self):
+        root, proc = self.cgroups("1000000 100000")
+        with open(proc, "w") as f:
+            f.write("1:cpu:/x\n")
+        self.assertIsNone(pc.cgroup_cpus(root, proc))
+        self.assertIsNone(pc.cgroup_cpus(root, proc + ".gone"))
+
+    def test_a_small_quota_is_still_one_cpu(self):
+        root, proc = self.cgroups("50000 100000")
+        self.assertEqual(pc.cgroup_cpus(root, proc), 1)
+
+    def test_online_cpus_takes_the_quota_only_when_it_is_less(self):
+        with mock.patch.object(os, "sched_getaffinity",
+                               lambda _: set(range(32))):
+            with mock.patch.object(pc, "cgroup_cpus", lambda: 10):
+                self.assertEqual(pc.online_cpus(), 10)
+            with mock.patch.object(pc, "cgroup_cpus", lambda: 64):
+                self.assertEqual(pc.online_cpus(), 32)
+            with mock.patch.object(pc, "cgroup_cpus", lambda: None):
+                self.assertEqual(pc.online_cpus(), 32)
 
     def test_online_cpus_is_at_least_one(self):
         self.assertGreaterEqual(pc.online_cpus(), 1)
@@ -92,6 +178,22 @@ class CheckResults(unittest.TestCase):
         _, results = self.check(writes({}))
         self.assertEqual(os.listdir(self.kept), [])
         self.assertEqual(results[1]["results_bytes"], 0)
+
+    def test_results_max_is_10_mib_unless_configured(self):
+        self.addCleanup(pc.configure, config.Project(example(), None))
+        pc.configure(config.Project(example(), None))
+        self.assertEqual(pc.RESULTS_MAX, 10 * 1024 * 1024)
+        data = example()
+        data["checks"]["results_max"] = "64M"
+        pc.configure(config.Project(data, None))
+        self.assertEqual(pc.RESULTS_MAX, 64 * 1024 * 1024)
+
+    def test_results_max_must_be_a_size(self):
+        data = example()
+        data["checks"]["results_max"] = "lots"
+        self.assertEqual(config.check(data),
+                         ["checks.results_max must be a size such as 64M "
+                          "(K, M, G or T)"])
 
     def test_too_much_is_dropped_whole(self):
         with mock.patch.object(pc, "RESULTS_MAX", 10):
@@ -230,6 +332,25 @@ class PruneCaches(unittest.TestCase):
     def path(self, *parts):
         return os.path.join(self.root, *parts)
 
+    def test_what_is_left_is_counted_in_the_one_walk(self):
+        # The total comes from the pruning walk itself (no second walk):
+        # what pass 1 and 2 removed isn't in it, nor is a link.
+        make(os.path.join(self.deps, "t-1a2b"), 100, 3, executable=True)
+        make(os.path.join(self.deps, "libx-1a2b.rlib"), 7, 3)
+        make(os.path.join(self.inc, "old-1", "s", "a.bin"), 30, 9)
+        make(os.path.join(self.inc, "new-1", "s", "a.bin"), 5, 0)
+        make(self.path("debug", ".fingerprint", "x", "f"), 3, 0)
+        os.symlink(os.path.join(self.deps, "libx-1a2b.rlib"),
+                   self.path("debug", "link"))
+        gone = pc.prune_caches([self.root], None, NOW)
+        self.assertEqual((gone["executables"], gone["incremental"]), (1, 1))
+        left = sum(st.st_size for _, st in pc.files_under(self.root))
+        self.assertEqual((gone["left"], left), (15, 15))
+        with mock.patch.object(pc, "files_under",
+                               side_effect=AssertionError("walked twice")):
+            self.assertEqual(pc.prune_caches([self.root], None, NOW)["left"],
+                             15)
+
     def test_stale_test_executables_go(self):
         old = make(self.path("debug", "deps", "t-aaa"), 10, 3, True)
         new = make(self.path("debug", "deps", "t-bbb"), 10, 0.1, True)
@@ -245,9 +366,138 @@ class PruneCaches(unittest.TestCase):
     def test_what_mains_last_green_run_wrote_stays(self):
         mains = make(self.path("debug", "deps", "t-main"), 1, 3, True)
         older = make(self.path("debug", "deps", "t-old"), 1, 5, True)
-        pc.prune_caches([self.root], None, NOW, main_since=NOW - 4 * DAY)
+        newer = make(self.path("debug", "deps", "t-new"), 1, 2, True)
+        pc.prune_caches([self.root], None, NOW, main_since=NOW - 4 * DAY,
+                        main_until=NOW - 3 * DAY)
         self.assertTrue(os.path.exists(mains))
         self.assertFalse(os.path.exists(older))
+        self.assertFalse(os.path.exists(newer))
+
+    def test_an_old_start_keeps_only_its_window(self):
+        # A start alone used to keep everything newer than it: when the
+        # default branch hadn't run green in a slot for days, no test
+        # binary was ever pruned there.
+        mains = make(self.path("debug", "deps", "t-main"), 1, 4 - 1 / 24,
+                     True)
+        later = make(self.path("debug", "deps", "t-later"), 1, 2, True)
+        pc.prune_caches([self.root], None, NOW, main_since=NOW - 4 * DAY)
+        self.assertTrue(os.path.exists(mains))
+        self.assertFalse(os.path.exists(later))
+
+    def test_stale_object_files_in_deps_go(self):
+        # A Mac's split debug info: one per codegen unit, millions of them,
+        # and they slow every process that reads the directory.
+        old = make(self.path("debug", "deps", "x-aaa.cgu0.rcgu.o"), 10, 3)
+        new = make(self.path("debug", "deps", "x-bbb.cgu0.rcgu.o"), 10, 0.1)
+        mains = make(self.path("debug", "deps", "x-ccc.cgu0.rcgu.o"), 10, 3.5)
+        elsewhere = make(self.path("debug", "build", "x", "y.o"), 10, 3)
+        gone = pc.prune_caches([self.root], None, NOW,
+                               main_since=NOW - 4 * DAY,
+                               main_until=NOW - 3.2 * DAY)
+        self.assertFalse(os.path.exists(old))
+        for kept in (new, mains, elsewhere):
+            self.assertTrue(os.path.exists(kept), kept)
+        self.assertEqual((gone["objects"], gone["freed"]), (1, 10))
+
+    def test_only_extensionless_executables_are_test_binaries(self):
+        macro = make(self.path("debug", "deps", "libm-aaa.so"), 1, 3, True)
+        script = make(self.path("debug", "deps", "run.sh"), 1, 3, True)
+        pc.prune_caches([self.root], None, NOW)
+        self.assertTrue(os.path.exists(macro))
+        self.assertTrue(os.path.exists(script))
+
+    def test_a_pruned_executables_split_debug_info_goes_with_it(self):
+        exe = make(self.path("debug", "deps", "t-aaa"), 10, 3, True)
+        dwos = [make(self.path("debug", "deps", "t-aaa.%s.rcgu.dwo" % n), 2, 3)
+                for n in ("cgu0.0a", "cgu1.0b")]
+        dep_info = make(self.path("debug", "deps", "t-aaa.d"), 1, 3)
+        gone = pc.prune_caches([self.root], None, NOW)
+        self.assertFalse(any(os.path.exists(p) for p in [exe] + dwos))
+        self.assertTrue(os.path.exists(dep_info))
+        self.assertEqual((gone["executables"], gone["dwo"], gone["freed"]),
+                         (1, 2, 14))
+
+    def test_orphaned_split_debug_info_goes_a_live_units_stays(self):
+        orphan = make(self.path("debug", "deps", "o-bbb.x.rcgu.dwo"), 2, 3)
+        make(self.path("debug", "deps", "o-bbb.d"), 1, 3)
+        recent = make(self.path("debug", "deps", "r-ccc.x.rcgu.dwo"), 2, 0.1)
+        lib = make(self.path("debug", "deps", "libl-ddd.rlib"), 5, 3)
+        libs = make(self.path("debug", "deps", "l-ddd.x.rcgu.dwo"), 2, 3)
+        meta = make(self.path("debug", "deps", "libm-eee.rmeta"), 5, 3)
+        metas = make(self.path("debug", "deps", "m-eee.x.rcgu.dwo"), 2, 3)
+        live = make(self.path("debug", "deps", "t-fff"), 5, 0.1, True)
+        lives = make(self.path("debug", "deps", "t-fff.x.rcgu.dwo"), 2, 3)
+        # Reused by the unit's incremental session: a hard link.
+        os.makedirs(self.inc, exist_ok=True)
+        os.link(lives, os.path.join(self.inc, "t-fff.x.rcgu.dwo"))
+        gone = pc.prune_caches([self.root], None, NOW)
+        self.assertFalse(os.path.exists(orphan))
+        for kept in (recent, lib, libs, meta, metas, live, lives):
+            self.assertTrue(os.path.exists(kept), kept)
+        self.assertEqual(gone["dwo"], 1)
+
+    def test_a_live_units_superseded_split_debug_info_goes(self):
+        # Each rebuild of a library writes its `.dwo` under new names;
+        # on 2026-11-15 a `deps` held 4.7 million, and ext4's directory
+        # index was full.
+        lib = make(self.path("debug", "deps", "libl-ddd.rlib"), 5, 0.1)
+        older = make(self.path("debug", "deps", "l-ddd.a.rcgu.dwo"), 2, 3)
+        recent = make(self.path("debug", "deps", "l-ddd.b.rcgu.dwo"), 2, 0.5)
+        linked = make(self.path("debug", "deps", "l-ddd.c.rcgu.dwo"), 2, 3)
+        os.makedirs(self.inc, exist_ok=True)
+        os.link(linked, os.path.join(self.inc, "l-ddd.c.rcgu.dwo"))
+        ancient = make(self.path("debug", "deps", "l-ddd.d.rcgu.dwo"), 2, 8)
+        os.link(ancient, os.path.join(self.inc, "l-ddd.d.rcgu.dwo"))
+        gone = pc.prune_caches([self.root], None, NOW)
+        for went in (older, ancient):
+            self.assertFalse(os.path.exists(went), went)
+        for kept in (lib, recent, linked):
+            self.assertTrue(os.path.exists(kept), kept)
+        self.assertEqual(gone["dwo"], 2)
+
+    def test_a_full_deps_directory_loses_split_debug_info_oldest_first(self):
+        # On 2026-11-20 one `deps` held 3.16 million entries though
+        # pruning by age ran on time, and ext4's index was full (#517).
+        lib = make(self.path("debug", "deps", "libl-ddd.rlib"), 5, 0.1)
+        dep_info = make(self.path("debug", "deps", "l-ddd.d"), 1, 0.1)
+        fresh = [make(self.path("debug", "deps", "l-ddd.%s.rcgu.dwo" % n),
+                      2, age) for n, age in (("a", 0.3), ("b", 0.2),
+                                             ("c", 0.1))]
+        linked = make(self.path("debug", "deps", "l-ddd.e.rcgu.dwo"), 2, 0.5)
+        os.makedirs(self.inc, exist_ok=True)
+        os.link(linked, os.path.join(self.inc, "l-ddd.e.rcgu.dwo"))
+        with mock.patch.object(pc, "DEPS_ENTRIES_MAX", 4):
+            gone = pc.prune_caches([self.root], None, NOW)
+        # Unlinked ones go before the older linked one, oldest first.
+        self.assertFalse(os.path.exists(fresh[0]))
+        self.assertFalse(os.path.exists(fresh[1]))
+        for kept in (lib, dep_info, fresh[2], linked):
+            self.assertTrue(os.path.exists(kept), kept)
+        self.assertEqual((gone["dwo"], gone["entries"]), (2, 4))
+
+    def test_linked_split_debug_info_goes_when_nothing_else_is_left(self):
+        lib = make(self.path("debug", "deps", "libl-ddd.rlib"), 5, 0.1)
+        older = make(self.path("debug", "deps", "l-ddd.a.rcgu.dwo"), 2, 0.5)
+        newer = make(self.path("debug", "deps", "l-ddd.b.rcgu.dwo"), 2, 0.2)
+        os.makedirs(self.inc, exist_ok=True)
+        for path in (older, newer):
+            os.link(path, os.path.join(self.inc, os.path.basename(path)))
+        with mock.patch.object(pc, "DEPS_ENTRIES_MAX", 2):
+            gone = pc.prune_caches([self.root], None, NOW)
+        self.assertFalse(os.path.exists(older))
+        for kept in (lib, newer):
+            self.assertTrue(os.path.exists(kept), kept)
+        # The incremental session keeps its own link.
+        self.assertTrue(os.path.exists(os.path.join(self.inc,
+                                                    "l-ddd.a.rcgu.dwo")))
+        self.assertEqual(gone["entries"], 2)
+
+    def test_under_the_bound_nothing_young_goes(self):
+        young = make(self.path("debug", "deps", "l-ddd.a.rcgu.dwo"), 2, 0.1)
+        make(self.path("debug", "deps", "libl-ddd.rlib"), 5, 0.1)
+        gone = pc.prune_caches([self.root], None, NOW)
+        self.assertTrue(os.path.exists(young))
+        self.assertEqual((gone["dwo"], gone["entries"]), (0, 2))
 
     def test_untouched_incremental_directories_go(self):
         make(self.path("debug", "incremental", "a-1", "s", "f"), 5, 10)
@@ -280,6 +530,17 @@ class PruneCaches(unittest.TestCase):
         self.assertEqual(sorted(os.listdir(self.inc)), [])
         self.assertEqual(sorted(os.listdir(self.deps)),
                          ["libx.rlib", "liby.rlib"])
+
+    def test_whole_top_directories_only_past_the_ceiling(self):
+        # A profile is a cold build: over the limit but under
+        # CACHE_CEILING times it, nothing more goes, and what is over is
+        # said.
+        debug = make(self.path("debug", "deps", "libx.rlib"), 40, 0.5)
+        wasm = make(self.path("wasm32", "debug", "deps", "liby.rlib"), 30, 0.3)
+        gone = pc.prune_caches([self.root], 50, NOW)
+        self.assertTrue(os.path.exists(debug) and os.path.exists(wasm))
+        self.assertEqual((gone["units"], gone["left"], gone["over"]),
+                         (0, 70, 20))
 
     def test_then_whole_top_directories_oldest_first(self):
         debug = make(self.path("debug", "deps", "libx.rlib"), 40, 0.5)
@@ -339,28 +600,48 @@ class PruneSlotCaches(StateCase):
     def test_the_slots_own_caches_and_a_log_line(self):
         now = pc.time.time()
         mine = make(os.path.join(self.state_dir, "cargo-target-2", "d", "a"),
-                    60, 0.5, now=now)
+                    80, 0.5, now=now)
         theirs = make(os.path.join(self.state_dir, "cargo-target", "d", "a"),
-                      60, 0.5, now=now)
+                      80, 0.5, now=now)
         gone = pc.prune_slot_caches(self.state_dir, 2, self.lines.append)
         self.assertFalse(os.path.exists(mine))
         self.assertTrue(os.path.exists(theirs))
-        self.assertEqual(gone["freed"], 60)
-        self.assertIn("CACHE-PRUNED slot 2: freed 60 bytes (0 executables, "
+        self.assertEqual(gone["freed"], 80)
+        self.assertIn("CACHE-PRUNED slot 2: freed 80 bytes (0 executables, "
                       "0 incremental directories, 1 directories over the limit); "
-                      "0 bytes left", self.lines[-1])
+                      "0 bytes left; 0 split debug info files, 0 object files",
+                      self.lines[-1])
+
+    def test_over_the_limit_under_the_ceiling_is_logged(self):
+        now = pc.time.time()
+        make(os.path.join(self.state_dir, "cargo-target", "d", "a"), 60, 0.5,
+             now=now)
+        gone = pc.prune_slot_caches(self.state_dir, 1, self.lines.append)
+        self.assertEqual((gone["freed"], gone["over"]), (0, 10))
+        self.assertIn("CACHE-OVER-LIMIT slot 1: 10 bytes over the limit of 50",
+                      self.lines[-1])
 
     def test_off_without_a_limit(self):
         with mock.patch.object(pc, "CACHE_LIMIT", None):
             self.assertIsNone(pc.prune_slot_caches(self.state_dir, 1))
 
     def test_main_since_comes_from_the_state(self):
-        self.write_state({"cache_main": {"1": 123.0}})
+        self.write_state({"cache_main": {"1": 123.0},
+                          "cache_main_end": {"1": 456.0}})
         seen = []
         with mock.patch.object(pc, "prune_caches",
                                lambda *a: seen.append(a) or {"freed": 0}):
             pc.prune_slot_caches(self.state_dir, 1)
-        self.assertEqual(seen[0][3], 123.0)
+        self.assertEqual(seen[0][3:], (123.0, 456.0))
+
+    def test_an_end_before_the_start_is_ignored(self):
+        self.write_state({"cache_main": {"1": 123.0},
+                          "cache_main_end": {"1": 100.0}})
+        seen = []
+        with mock.patch.object(pc, "prune_caches",
+                               lambda *a: seen.append(a) or {"freed": 0}):
+            pc.prune_slot_caches(self.state_dir, 1)
+        self.assertEqual(seen[0][3:], (123.0, None))
 
     def test_a_failure_is_logged_not_raised(self):
         def broken(*args):
@@ -370,6 +651,74 @@ class PruneSlotCaches(StateCase):
                 self.state_dir, 1, self.lines.append))
         self.assertIn("CACHE-PRUNE-FAILED slot 1: OSError: disk gone",
                       self.lines[-1])
+
+
+class PruneWhenDue(StateCase):
+    """checks.cache_prune_minutes: a slot pruned recently, with room to
+    spare, skips the walk; near the limit it prunes after every run."""
+
+    def setUp(self):
+        super().setUp()
+        for name, value in (("CACHE_LIMIT", 100),
+                            ("CACHES", {"CARGO_TARGET_DIR": "cargo-target"}),
+                            ("CACHE_PRUNE_EVERY",
+                             pc.datetime.timedelta(minutes=60))):
+            patch = mock.patch.object(pc, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        os.makedirs(os.path.join(self.state_dir, "cargo-target-2"))
+        self.walks = []
+
+    def prune(self, at, left):
+        def walk(*args):
+            self.walks.append(at)
+            return {"freed": 0, "over": 0, "left": left}
+        with mock.patch.object(pc, "prune_caches", walk):
+            return pc.prune_slot_caches(self.state_dir, 2, self.lines.append,
+                                        clock=lambda: at)
+
+    def test_a_roomy_slot_skips_the_walk_for_an_hour(self):
+        self.prune(1000.0, 75)
+        self.assertEqual(pc.load(self.state_dir)["cache_pruned"],
+                         {"2": {"at": 1000.0, "left": 75}})
+        self.assertIsNone(self.prune(1000.0 + 59 * 60, 75))
+        self.prune(1000.0 + 60 * 60, 75)
+        self.assertEqual(self.walks, [1000.0, 1000.0 + 3600])
+
+    def test_near_the_limit_every_run_prunes(self):
+        self.prune(1000.0, 76)
+        self.prune(1060.0, 76)
+        self.assertEqual(self.walks, [1000.0, 1060.0])
+
+    def test_zero_prunes_after_every_run(self):
+        with mock.patch.object(pc, "CACHE_PRUNE_EVERY",
+                               pc.datetime.timedelta(0)):
+            self.prune(1000.0, 0)
+            self.prune(1001.0, 0)
+        self.assertEqual(self.walks, [1000.0, 1001.0])
+
+    def test_each_slot_by_its_own_record(self):
+        self.write_state({"cache_pruned": {"1": {"at": 1000.0, "left": 0}}})
+        self.prune(1001.0, 0)
+        self.assertEqual(self.walks, [1001.0])
+
+    def test_a_clock_gone_back_or_a_bad_record_prunes(self):
+        for record in ({"at": 2000.0, "left": 0}, {"at": "x", "left": 0},
+                       {"left": 0}, {"at": 1000.0, "left": None}, "junk"):
+            self.assertTrue(pc.prune_due(
+                {"cache_pruned": {"2": record}}, 2, 1500.0), record)
+
+    def test_configured(self):
+        data = example()
+        self.assertEqual(config.check(data), [])
+        data["checks"]["cache_prune_minutes"] = 0
+        self.assertEqual(config.check(data), [])
+        pc.configure(config.Project(data, None))
+        self.addCleanup(pc.configure, config.Project(example(), None))
+        self.assertEqual(pc.CACHE_PRUNE_EVERY, pc.datetime.timedelta(0))
+        data["checks"]["cache_prune_minutes"] = -1
+        self.assertEqual(config.check(data), [
+            "checks.cache_prune_minutes must be 0 (after every run) or more"])
 
 
 class CachesInTheWorker(RepoCase):
@@ -400,6 +749,49 @@ class CachesInTheWorker(RepoCase):
         pc.worker(self.repo, self.state_dir, tip, 0, pc.sh, self.lines.append,
                   lambda: next(clock), None, main=True)
         self.assertGreaterEqual(self.state()["cache_main"]["1"], before)
+        self.assertGreaterEqual(self.state()["cache_main_end"]["1"],
+                                self.state()["cache_main"]["1"])
+
+        # And the head they were built at, for checks.warm, and the slot
+        # every run names.
+        self.assertEqual(self.state()["cache_main_sha"]["1"], tip)
+        self.assertEqual(self.state()["results"][tip]["slot"], 1)
+
+    def warm(self, tip, slot=2):
+        """A warming of `tip` in `slot`, whose own verdict is already
+        green."""
+        self.write_state({"waiting": {}, "results": {tip: {
+            "pr": 0, "main": True, "ok": True, "failed": [],
+            "finished": pc.iso(T0), "slot": 1}}})
+        clock = iter([T0, T0 + datetime.timedelta(minutes=1)])
+        return pc.worker(self.repo, self.state_dir, tip, 0, pc.sh,
+                         self.lines.append, lambda: next(clock),
+                         lambda *a: self.posts.append(a) or True,
+                         slot=slot, main=True, warm=True)
+
+    def test_a_warming_builds_the_slot_and_leaves_the_verdict_alone(self):
+        tip = self.move_main({"B": "b2\n"})
+        self.assertEqual(self.warm(tip), 0)
+        state = self.state()
+        self.assertEqual(state["results"][tip]["slot"], 1)
+        self.assertNotIn("overhead", state["results"][tip])
+        self.assertEqual((state["warm"]["2"]["sha"], state["warm"]["2"]["ok"],
+                          state["warm"]["2"]["slot"]), (tip, True, 2))
+        self.assertEqual(state["cache_main_sha"]["2"], tip)
+        self.assertEqual(self.posts, [])
+        self.assertIn("WARM-GREEN main %s in slot 2: green" % tip[:10],
+                      self.logged())
+
+    def test_a_red_warming_changes_no_verdict(self):
+        tip = self.move_main({"B": "b2\n"})
+        with mock.patch.object(pc, "STEPS", [("fail", ["false"], None)]):
+            self.assertEqual(self.warm(tip), 1)
+        state = self.state()
+        self.assertIs(state["results"][tip]["ok"], True)
+        self.assertIs(state["warm"]["2"]["ok"], False)
+        self.assertNotIn("2", state.get("cache_main_sha", {}))
+        self.assertEqual(self.posts, [])
+        self.assertIn("WARM-RED main %s in slot 2" % tip[:10], self.logged())
 
 
 if __name__ == "__main__":

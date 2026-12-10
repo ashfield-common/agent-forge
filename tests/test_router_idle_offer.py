@@ -24,6 +24,7 @@ UIDEV = "uidevwidgetagent[bot]"
 # Idle since 13:30Z: half an hour before NOW, past the default 10 minutes.
 IDLE = "2026-10-09T13:30:00Z"
 LATER_IDLE = "2026-10-09T15:00:00Z"
+EARLIER_IDLE = "2026-10-09T13:00:00Z"
 
 
 def project(offer=None):
@@ -44,7 +45,7 @@ def configure(test, offer):
 
 def entry(name, status="idle", since=IDLE):
     return {"name": name, "nick": name, "status": status,
-            "idle_since": since if status == "idle" else None}
+            "idle_since": since if status in ("idle", "shell") else None}
 
 
 def directory(*entries, complete=True):
@@ -68,12 +69,14 @@ def pr(number, author=LEADDEV, body="", closes=(), **more):
     return node
 
 
-def context(prs=(), issues=(), listing=None, only=None, when=NOW, pages=()):
+def context(prs=(), issues=(), listing=None, only=None, when=NOW, pages=(),
+            previous=None):
     """A Context as the engine builds it: through `fetch`."""
     got_prs, got_issues = r.fetch(FakeGitHub(
         response(list(prs), list(issues)), *pages))
     return router.Context(rules.Roster(project({})), when, got_prs,
-                          got_issues, only=only, directory=listing)
+                          got_issues, only=only, directory=listing,
+                          previous=previous)
 
 
 class Config(unittest.TestCase):
@@ -100,6 +103,29 @@ class Config(unittest.TestCase):
         self.assertEqual(self.problems({"idle_minutes": 0}),
                          ["router.idle_offer.idle_minutes must be at least 1"])
 
+    def test_shell_minutes_an_integer_of_at_least_one(self):
+        self.assertEqual(self.problems({"shell_minutes": 20}), [])
+        self.assertEqual(self.problems({"shell_minutes": 0}),
+                         ["router.idle_offer.shell_minutes must be at least "
+                          "1"])
+        self.assertEqual(self.problems({"shell_minutes": "20"}),
+                         ["router.idle_offer.shell_minutes must be an "
+                          "integer"])
+
+    def test_hand_over_above_an_integer_of_at_least_zero(self):
+        self.assertEqual(self.problems({"hand_over_above": 0}), [])
+        self.assertEqual(self.problems({"hand_over_above": -1}),
+                         ["router.idle_offer.hand_over_above must be at "
+                          "least 0"])
+        self.assertEqual(len(self.problems({"hand_over_above": "3"})), 1)
+
+    def test_retell_minutes_an_integer_of_at_least_thirty(self):
+        self.assertEqual(self.problems({"retell_minutes": 30}), [])
+        self.assertEqual(self.problems({"retell_minutes": 29}),
+                         ["router.idle_offer.retell_minutes must be at "
+                          "least 30"])
+        self.assertEqual(len(self.problems({"retell_minutes": "60"})), 1)
+
     def test_report_to_is_an_agent(self):
         self.assertEqual(self.problems({"report_to": "Merger"}),
                          ["router.idle_offer.report_to: 'Merger' is not an "
@@ -119,7 +145,9 @@ class Configure(unittest.TestCase):
     def test_defaults(self):
         configure(self, {})
         self.assertEqual(rules.IDLE_OFFER,
-                         {"idle_minutes": 10, "report_to": None})
+                         {"idle_minutes": 10, "shell_minutes": None,
+                          "report_to": None, "hand_over_above": None,
+                          "retell_minutes": None})
         self.assertTrue(rules.wants_directory)
 
     def test_the_rules_load_with_it(self):
@@ -166,12 +194,102 @@ class Idle(unittest.TestCase):
                                    entry("WidgetMerger"), entry("alice")),
                          {"Helper": IDLE})
 
+    def test_a_twin_idle_makes_her_idle_since_the_longest_idle(self):
+        data = example()
+        data["agents"]["LeadDev"]["twins"] = ["WidgetLeadDevTwin"]
+        twin = rules.Roster(config.Project(data, None))
+        listing = directory(entry("WidgetLeadDev", "busy"),
+                            entry("WidgetLeadDevTwin"))
+        got = rules.idle_agents(router.Context(twin, NOW, [], [],
+                                               directory=listing))
+        self.assertEqual(got, {"LeadDev": IDLE})
+        listing = directory(entry("WidgetLeadDev", since=T1),
+                            entry("WidgetLeadDevTwin"))
+        got = rules.idle_agents(router.Context(twin, NOW, [], [],
+                                               directory=listing))
+        self.assertEqual(got, {"LeadDev": min(T1, IDLE)})
+        listing = directory(entry("WidgetLeadDev", "busy"),
+                            entry("WidgetLeadDevTwin", "busy"))
+        self.assertEqual(rules.idle_agents(router.Context(
+            twin, NOW, [], [], directory=listing)), {})
+
+    def test_an_agent_who_is_away_is_never_idle(self):
+        data = example()
+        data["agents"]["UIDev"]["away"] = "LeadDev"
+        away = rules.Roster(config.Project(data, None))
+        listing = directory(entry("WidgetLeadDev"), entry("WidgetUIDev"))
+        self.assertEqual(rules.idle_agents(router.Context(
+            away, NOW, [], [], directory=listing)), {"LeadDev": IDLE})
+
     def test_listed_twice_idle_only_if_both_are_since_the_later(self):
         self.assertEqual(self.idle(entry("WidgetLeadDev"),
                                    entry("WidgetLeadDev", "busy")), {})
         self.assertEqual(self.idle(entry("WidgetLeadDev", since=T1),
                                    entry("WidgetLeadDev")),
                          {"LeadDev": IDLE})
+
+
+class Shell(unittest.TestCase):
+    """`shell`: the turn has ended, a background task still runs (design
+    0017). Idle only with `shell_minutes`, and only after that long."""
+
+    def idle(self, *entries):
+        return rules.idle_sweep(context(listing=directory(*entries)))
+
+    def test_not_idle_without_shell_minutes(self):
+        configure(self, {"idle_minutes": 10})
+        self.assertEqual(self.idle(entry("WidgetLeadDev", "shell")), {})
+
+    def test_idle_after_shell_minutes(self):
+        configure(self, {"idle_minutes": 10, "shell_minutes": 20})
+        # 30 minutes in shell: past 20.
+        self.assertEqual(self.idle(entry("WidgetLeadDev", "shell")),
+                         {"LeadDev": (IDLE, True)})
+        # 15 minutes: past idle_minutes, not yet shell_minutes.
+        self.assertEqual(self.idle(entry("WidgetLeadDev", "shell",
+                                         since="2026-10-09T13:45:00Z")), {})
+        self.assertEqual(self.idle(entry("WidgetLeadDev", "shell",
+                                         since="2026-10-09T13:40:00Z")),
+                         {"LeadDev": ("2026-10-09T13:40:00Z", True)})
+
+    def test_shell_with_no_time_is_not_idle(self):
+        configure(self, {"shell_minutes": 20})
+        self.assertEqual(self.idle(entry("WidgetLeadDev", "shell",
+                                         since=None)), {})
+
+    def test_idle_is_not_shell(self):
+        configure(self, {"shell_minutes": 20})
+        self.assertEqual(self.idle(entry("WidgetLeadDev")),
+                         {"LeadDev": (IDLE, False)})
+
+    def test_listed_twice_each_long_enough_in_its_own_status(self):
+        configure(self, {"idle_minutes": 10, "shell_minutes": 20})
+        self.assertEqual(self.idle(
+            entry("WidgetLeadDev", since="2026-10-09T13:45:00Z"),
+            entry("WidgetLeadDev", "shell")),
+            {"LeadDev": ("2026-10-09T13:45:00Z", True)})
+        self.assertEqual(self.idle(
+            entry("WidgetLeadDev"),
+            entry("WidgetLeadDev", "shell", since="2026-10-09T13:45:00Z")),
+            {})
+
+    def test_the_offer_says_a_task_still_runs(self):
+        configure(self, {"shell_minutes": 20})
+        ctx = context(issues=[owned(30, title="Draw the cat")],
+                      listing=directory(entry("WidgetLeadDev", "shell")))
+        [decision] = rules.sweep(ctx)
+        self.assertEqual((decision.agent, decision.rule, decision.event),
+                         ("LeadDev", 15, IDLE))
+        self.assertTrue(decision.line.endswith(
+            "You have been idle since 13:30Z. A background task of yours "
+            "has been running since 13:30Z. Stop it if it is stale."),
+            decision.line)
+
+    def test_a_developer_with_nothing_is_reported_from_shell_too(self):
+        configure(self, {"shell_minutes": 20, "report_to": "LeadDev"})
+        ctx = context(listing=directory(entry("WidgetUIDev", "shell")))
+        self.assertEqual([(d.agent, d.rule) for d in rules.sweep(ctx)],
+                         [("LeadDev", 16)])
 
 
 class Actionable(unittest.TestCase):
@@ -205,19 +323,51 @@ class Actionable(unittest.TestCase):
             owned(30, labels=["Status:waiting-owner"]),
             owned(31, labels=["Status:waiting-external"])]), [])
 
+    def test_not_deferred_until_a_time_still_to_come(self):
+        # Defer-until on an issue is a timed wait: it was named as the
+        # owner's oldest item before its date.
+        self.assertEqual(self.offer([
+            owned(30, body="Defer-until: 2099-01-01\n")]), [])
+        # A passed one is rule 24's turn, which wakes her itself, so no
+        # offer is needed for it.
+        self.assertEqual(self.offer([
+            owned(30, body="Defer-until: 2000-01-01\n")]), [])
+        self.assertEqual(rules.owned_issues("LeadDev", context(
+            issues=[owned(30, body="Defer-until: 2000-01-01\n")]))[0][0]
+            ["number"], 30)
+
+    def test_deferred_with_a_note_after_the_time(self):
+        # 12-02: "Defer-until: 2026-12-03T12:00Z (Monitoring: ...)" was
+        # read as no time at all, and its owner was told nothing blocked
+        # the issue. Words after the time are a note.
+        self.assertEqual(self.offer([
+            owned(30, body="Defer-until: 2099-01-01T12:00Z (waits for #29)\n")
+        ]), [])
+        self.assertEqual(rules.owned_issues("LeadDev", context(
+            issues=[owned(30, body="Defer-until: 2099-01-01T12:00Z (a note)\n")
+                    ]))[2], 1)
+
+    def test_not_waiting_on_anything_else(self):
+        # A parked item (Status:waiting-backlog) is a wait too: it was
+        # offered as idle work.
+        self.assertEqual(self.offer([
+            owned(30, labels=["Status:waiting-backlog"])]), [])
+
     def test_not_while_a_blocker_is_open(self):
         self.assertEqual(self.offer([owned(30, body="Blocked-by: #31\n"),
                                      owned(31, owner="UIDev")]), [])
 
     def test_once_every_blocker_has_closed(self):
-        # Written after the closes, so rule 14 has no turn for it.
+        # Rule 14 holds while the lines name only closed items, however
+        # long ago they were written, so her turn wakes her rather than
+        # an offer; the issue is no longer counted as blocked.
         issue = owned(30, body="Blocked-by: #1\nBlocked-by: #2\n")
         issue["lastEditedAt"] = T2
         self.assertEqual(self.offer(
             [issue],
             pages=[{"data": {"repository": {
                 "n1": {"state": "MERGED", "closedAt": T1},
-                "n2": {"state": "CLOSED", "closedAt": T1}}}}]), ["#30"])
+                "n2": {"state": "CLOSED", "closedAt": T1}}}}]), [])
 
     def test_a_number_naming_nothing_does_not_block(self):
         self.assertEqual(self.offer(
@@ -240,9 +390,21 @@ class Actionable(unittest.TestCase):
             self.assertEqual(self.offer([owned(30), owned(31, created=T1)],
                                         prs=[pr(41, **kind)]), ["#31"], kind)
 
+    def test_not_when_its_own_pull_request_names_it_in_words(self):
+        # As commit messages do: "(issue 30)".
+        for body in ("Write the cat (issue 30).", "For Issue 30.",
+                     "issues 29 and 30", "issues 28, 30 and 32",
+                     "issues 28, 29, and 30"):
+            self.assertEqual(self.offer([owned(30), owned(31, created=T1)],
+                                        prs=[pr(41, body=body)]), ["#31"],
+                             body)
+
     def test_a_reference_that_isnt_one(self):
         self.assertEqual(self.offer([owned(30)], prs=[pr(41, body=(
             "x#30, &#30; and pull/30 are not references"))]), ["#30"])
+        self.assertEqual(self.offer([owned(30)], prs=[pr(41, body=(
+            "tissue 30, issue30 and issues of 30 are not either"))]),
+            ["#30"])
 
     def test_someone_elses_pull_request_does_not_count(self):
         self.assertEqual(self.offer([owned(30)], prs=[
@@ -277,6 +439,41 @@ class Offer(unittest.TestCase):
             comment(REVIEWER, T2)])], listing=directory(entry("WidgetLeadDev")))
         self.assertEqual(rules.sweep(ctx), [])
 
+    def test_an_idle_agent_is_reminded_of_a_turn_it_was_woken_for(self):
+        # 2026-11-13: a stack's base handed back for a conflict sat with
+        # its idle author, whose only nudge was a reminder hours away.
+        issues = [owned(30), owned(31, comments=[comment(REVIEWER, T2)])]
+        decided = rules.route_issue(context(issues=issues).issues[1],
+                                    rules.Roster(project({})))
+        previous = {"at": T2, "items": {"31": [{
+            "agent": "LeadDev", "rule": decided["rule"],
+            "event": decided["event"], "kind": "turn",
+            "suppressed": None}]}}
+        ctx = context(issues=issues, previous=previous,
+                      listing=directory(entry("WidgetLeadDev")))
+        [got] = rules.sweep(ctx)
+        self.assertEqual((got.agent, got.rule, got.event),
+                         ("LeadDev", 15, IDLE))
+        self.assertEqual(got.line, "You have been idle since 13:30Z, and it "
+                         "is your turn: %s. Act on it, or say on it why not."
+                         % decided["line"])
+
+    def test_a_blocked_red_is_no_turn_to_remind_of(self):
+        # A red pull request whose base is open (Blocked-by:) was its
+        # author's turn, and rule 15 reminded her of it every retell.
+        red = pr_node(41, author=LEADDEV, statuses=[{
+            "context": "vm/build-and-test", "state": "FAILURE",
+            "createdAt": T1, "creator": {"login": "mergerwidgetagent"}}])
+        red["body"] = "Blocked-by: #40\n"
+        ctx = context(prs=[red, pr_node(40, author=UIDEV)])
+        self.assertEqual(rules.turns_of("LeadDev", ctx), [])
+
+    def test_no_reminder_of_a_turn_not_yet_woken_for(self):
+        issues = [owned(30), owned(31, comments=[comment(REVIEWER, T2)])]
+        ctx = context(issues=issues, previous={"at": T2, "items": {}},
+                      listing=directory(entry("WidgetLeadDev")))
+        self.assertEqual(rules.sweep(ctx), [])
+
     def test_another_agents_turn_does_not_stop_it(self):
         ctx = context(issues=[owned(30), owned(31, owner="UIDev", comments=[
             comment(REVIEWER, T2)])], listing=directory(entry("WidgetLeadDev")))
@@ -292,6 +489,84 @@ class Offer(unittest.TestCase):
         ctx = context(issues=[owned(30)], only=frozenset({30}),
                       listing=directory(entry("WidgetLeadDev")))
         self.assertEqual(rules.sweep(ctx), [])
+
+
+class Retell(unittest.TestCase):
+    """`idle_offer.retell_minutes`: the offer, not the report, is told
+    again while the same idle period lasts."""
+
+    def setUp(self):
+        configure(self, {"report_to": "LeadDev", "retell_minutes": 120})
+
+    def test_the_offer_is_reminded_every_retell_minutes(self):
+        got = rules.sweep(context(issues=[owned(30)],
+                                  listing=directory(entry("WidgetLeadDev"))))
+        self.assertEqual([(d.rule, d.event) for d in got], [(15, IDLE)])
+        reminder = got[0].reminder
+        self.assertEqual((reminder.first_s, reminder.ceiling_s),
+                         (7200.0, 7200.0))
+        # Never sooner than the interval, and it doesn't grow.
+        for sent in (0, 1, 5):
+            wait = reminder.wait("k", sent)
+            self.assertGreaterEqual(wait, 7200.0)
+            self.assertLessEqual(wait, 7200.0 * 1.5)
+
+    def test_the_report_is_still_said_once(self):
+        got = rules.sweep(context(issues=[],
+                                  listing=directory(entry("WidgetUIDev"))))
+        self.assertEqual([(d.rule, d.reminder) for d in got],
+                         [(16, router.ONCE)])
+
+    def test_the_report_is_kept_for_the_day(self):
+        # agent-forge #561: busy for one run, the turn was forgotten.
+        got = rules.sweep(context(issues=[],
+                                  listing=directory(entry("WidgetUIDev"))))
+        self.assertEqual(got[0].keep, 24 * 3600)
+
+    def test_without_it_the_offer_is_said_once(self):
+        configure(self, {"report_to": "LeadDev"})
+        got = rules.sweep(context(issues=[owned(30)],
+                                  listing=directory(entry("WidgetLeadDev"))))
+        self.assertEqual(got[0].reminder, router.ONCE)
+
+
+class NotOffered(unittest.TestCase):
+    """An agent whose entry says `"offer": false`."""
+
+    def sweep(self, issues, *entries):
+        data = example()
+        data["router"] = {"idle_offer": {"report_to": "LeadDev"}}
+        data["agents"]["UIDev"]["offer"] = False
+        project = config.Project(data, None)
+        r.configure(project)
+        self.addCleanup(r.configure, config.Project(example(), None))
+        got_prs, got_issues = r.fetch(FakeGitHub(response([], list(issues))))
+        return rules.sweep(router.Context(
+            rules.Roster(project), NOW, got_prs, got_issues,
+            directory=directory(*entries)))
+
+    def test_never_offered_work(self):
+        self.assertEqual(self.sweep([owned(30, owner="UIDev")],
+                                    entry("WidgetUIDev")), [])
+
+    def test_never_reported_idle(self):
+        self.assertEqual(self.sweep([], entry("WidgetUIDev")), [])
+
+    def test_others_are_as_before(self):
+        got = self.sweep([owned(30)], entry("WidgetUIDev"),
+                         entry("WidgetLeadDev"), entry("Helper"))
+        self.assertEqual([(d.agent, d.rule) for d in got],
+                         [("LeadDev", 16), ("LeadDev", 15)])
+
+    def test_the_roster_reads_it(self):
+        data = example()
+        data["agents"]["UIDev"].update(offer=False, areas={"paths": ["ui/"]})
+        roster = rules.Roster(config.Project(data, None))
+        self.assertEqual((roster.offered("UIDev"), roster.offered("LeadDev")),
+                         (False, True))
+        self.assertEqual(roster.areas("UIDev"), {"paths": ["ui/"],
+                                                 "labels": []})
+        self.assertIsNone(roster.areas("LeadDev"))
 
 
 class Report(unittest.TestCase):
@@ -311,10 +586,20 @@ class Report(unittest.TestCase):
             [pr(41, author=UIDEV, body="Closes #33"), pr(42, author=UIDEV)],
             entry("WidgetUIDev"))
         self.assertEqual(got, [router.Decision(
-            None, "LeadDev", 16, "UIDev " + IDLE,
+            None, "LeadDev", 16, got[0].event,
             "UIDev has been idle since 13:30Z with nothing it can act on (2 "
-            "open pull requests, 1 issue blocked, 1 issue waiting).",
-            reminder=router.ONCE)])
+            "open pull requests, 1 issue blocked, 1 issue waiting). Held: "
+            "#30 Blocked-by #31 (open); #32 Status:waiting-owner; #33 in "
+            "hand: PR #41.",
+            reminder=router.ONCE, keep=24 * 3600)])
+
+    def test_the_held_list_is_capped(self):
+        issues = [owned(n, owner="UIDev", labels=["Status:waiting-owner"])
+                  for n in range(100, 120)]
+        got = self.sweep(issues, [], entry("WidgetUIDev"))
+        line = got[0].line
+        self.assertIn("#114 Status:waiting-owner; and 5 more.", line)
+        self.assertNotIn("#115", line)
 
     def test_owning_nothing_at_all(self):
         got = self.sweep([], [], entry("WidgetUIDev"))
@@ -323,12 +608,50 @@ class Report(unittest.TestCase):
 
     def test_one_report_per_developer(self):
         got = self.sweep([], [], entry("WidgetUIDev"), entry("Helper"))
-        self.assertEqual([d.event for d in got],
-                         ["Helper " + IDLE, "UIDev " + IDLE])
+        self.assertEqual([d.event.split()[:2] for d in got],
+                         [["Helper", "2026-10-09"], ["UIDev", "2026-10-09"]])
+
+    def test_the_same_report_keeps_its_event_across_idle_periods(self):
+        # agent-forge #489: a new idle period with nothing changed is
+        # the same event, so it isn't said again that day.
+        first = self.sweep([], [], entry("WidgetUIDev"))
+        later = self.sweep([], [], entry("WidgetUIDev",
+                                         since=EARLIER_IDLE))
+        self.assertEqual(first[0].event, later[0].event)
+        self.assertNotEqual(first[0].line, later[0].line)
+
+    def test_a_changed_report_is_a_new_event(self):
+        first = self.sweep([], [], entry("WidgetUIDev"))
+        changed = self.sweep([owned(32, owner="UIDev",
+                                    labels=["Status:waiting-owner"])],
+                             [], entry("WidgetUIDev", since=EARLIER_IDLE))
+        self.assertNotEqual(first[0].event, changed[0].event)
 
     def test_not_a_reviewer_or_report_to_itself(self):
         self.assertEqual(self.sweep([], [], entry("WidgetReviewer"),
                                     entry("WidgetLeadDev")), [])
+
+    def collaborating(self, issues, *entries):
+        """A sweep with Helper a collaborator."""
+        data = example()
+        data["router"] = {"idle_offer": {"report_to": "LeadDev"}}
+        data["agents"]["Helper"]["kind"] = "collaborator"
+        project = config.Project(data, None)
+        r.configure(project)
+        got_prs, got_issues = r.fetch(FakeGitHub(response([], list(issues))))
+        return rules.sweep(router.Context(
+            rules.Roster(project), NOW, got_prs, got_issues,
+            directory=directory(*entries)))
+
+    def test_not_a_collaborator_with_nothing_of_hers(self):
+        # She works on the project only when given something.
+        self.assertEqual(self.collaborating(
+            [owned(30, owner="UIDev")], entry("Helper")), [])
+
+    def test_a_collaborator_is_offered_her_own_issues(self):
+        got = self.collaborating([owned(30, owner="Helper")],
+                                 entry("Helper"))
+        self.assertEqual([(d.agent, d.rule) for d in got], [("Helper", 15)])
 
     def test_not_while_the_developer_has_a_turn(self):
         self.assertEqual(self.sweep([owned(30, owner="UIDev", comments=[
@@ -338,6 +661,83 @@ class Report(unittest.TestCase):
     def test_nobody_without_report_to(self):
         configure(self, {})
         self.assertEqual(self.sweep([], [], entry("WidgetUIDev")), [])
+
+
+class HandOver(unittest.TestCase):
+    """designs/0038: the report asks for an issue someone else holds."""
+
+    def setUp(self):
+        configure(self, {"report_to": "LeadDev", "hand_over_above": 2})
+
+    def sweep(self, *issues):
+        return rules.sweep(context((), issues, directory(
+            entry("WidgetUIDev"))))
+
+    def test_off_without_the_key(self):
+        configure(self, {"report_to": "LeadDev"})
+        got = self.sweep(*[owned(n) for n in (30, 31, 32, 33)])
+        self.assertEqual(got[0].line, "UIDev has been idle since 13:30Z with "
+                         "nothing it can act on (no open issues of its own).")
+
+    def test_more_than_hand_over_above_unstarted(self):
+        got = self.sweep(owned(30, created=T1), owned(31, created=T0),
+                         owned(32, created=T2))
+        self.assertEqual(got[0].line, "UIDev has been idle since 13:30Z with "
+                         "nothing it can act on (no open issues of its own). "
+                         "LeadDev owns 3 actionable issues it hasn't started "
+                         "(#31, #30, #32): hand one to UIDev, or say why not.")
+
+    def test_not_at_hand_over_above(self):
+        got = self.sweep(owned(30), owned(31))
+        self.assertNotIn("hasn't started", got[0].line)
+
+    def test_in_progress_blocked_waiting_or_in_hand_are_started(self):
+        got = self.sweep(owned(30, labels=["Status:in-progress"]),
+                         owned(31, body="Blocked-by: #40\n"),
+                         owned(40, owner="Reviewer"),
+                         owned(32, labels=["Status:waiting-owner"]),
+                         owned(33), owned(34))
+        self.assertNotIn("hasn't started", got[0].line)
+
+    def test_an_agent_who_keeps_her_issues_is_not_asked(self):
+        data = example()
+        data["router"] = {"idle_offer": {"report_to": "LeadDev",
+                                         "hand_over_above": 2}}
+        data["agents"]["LeadDev"]["hand_over"] = False
+        project = config.Project(data, None)
+        r.configure(project)
+        got_prs, got_issues = r.fetch(FakeGitHub(response(
+            [], [owned(n) for n in (30, 31, 32, 33)])))
+        got = rules.sweep(router.Context(
+            rules.Roster(project), NOW, got_prs, got_issues,
+            directory=directory(entry("WidgetUIDev"))))
+        self.assertEqual(got[0].line, "UIDev has been idle since 13:30Z with "
+                         "nothing it can act on (no open issues of its own).")
+        self.assertEqual((rules.Roster(project).handed_over("LeadDev"),
+                          rules.Roster(project).handed_over("UIDev")),
+                         (False, True))
+
+    def test_stats_watch_issues_are_not_handed_over(self):
+        # agent-forge #522: their owner re-measures them.
+        got = self.sweep(owned(30), *[owned(n, labels=["stats-watch"])
+                                      for n in (31, 32, 33)])
+        self.assertNotIn("hasn't started", got[0].line)
+
+    def test_the_most_then_the_oldest(self):
+        got = self.sweep(*[owned(n, owner="Reviewer", created=T1)
+                           for n in (40, 41, 42)],
+                         *[owned(n, created=T0) for n in (30, 31, 32)])
+        self.assertIn("LeadDev owns 3", got[0].line)
+        got = self.sweep(*[owned(n, owner="Reviewer", created=T1)
+                           for n in (40, 41, 42, 43)],
+                         *[owned(n, created=T0) for n in (30, 31, 32)])
+        self.assertIn("Reviewer owns 4", got[0].line)
+
+    def test_at_most_ten_listed(self):
+        got = self.sweep(*[owned(n) for n in range(30, 42)])
+        self.assertIn("LeadDev owns 12 actionable issues it hasn't started "
+                      "(#30, #31, #32, #33, #34, #35, #36, #37, #38, #39, "
+                      "...)", got[0].line)
 
 
 class Engine(unittest.TestCase):
@@ -378,6 +778,17 @@ class Engine(unittest.TestCase):
                         None)
         self.run_router([owned(30)], when=NOW + datetime.timedelta(hours=7))
         self.assertEqual([s for s, _ in self.posts], ["WidgetLeadDev"])
+
+    def test_shell_then_idle_is_one_idle_period(self):
+        # The turn ended once: xmpp-mcp keeps its time from shell to idle.
+        configure(self, {"report_to": "LeadDev", "shell_minutes": 20})
+        self.listing = (directory(entry("WidgetLeadDev", "shell")), None)
+        self.run_router([owned(30)])
+        self.assertEqual([s for s, _ in self.posts], ["WidgetLeadDev"])
+        self.assertIn("A background task of yours", self.posts[0][1])
+        self.listing = (directory(entry("WidgetLeadDev")), None)
+        self.run_router([owned(30)], when=NOW + datetime.timedelta(hours=1))
+        self.assertEqual(self.posts, [])
 
     def test_another_item_in_the_same_idle_period_is_not_offered(self):
         self.run_router([owned(30), owned(31, created=T1)])

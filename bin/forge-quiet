@@ -1,0 +1,352 @@
+#!/usr/bin/env python3
+"""Ask a shared host to stay quiet for a while, or ask whether it must.
+
+    forge-quiet hold 45 "SSSS baseline on the GPU VM"
+    forge-quiet release
+    forge-quiet status
+    forge-quiet thaw
+
+An agent timing something on a host other agents share takes a
+**hold**: until it ends or is released, heavy work on that host (builds,
+check runs, deploys) waits. A hold is one file in the project's quiet
+directory, `quiet.dir` in its configuration, named for the holder; see
+agent_forge/quiet.py for the format. A hold past its time is void, so a
+holder that dies blocks nothing for longer than it asked.
+
+**hold <minutes> <reason>** takes the holder's hold, or replaces it: at
+most `quiet.max_minutes` (default 120). A hold stops heavy work from
+starting, not work already under way, so when the configuration has a
+`quiet.settle` command, hold then runs it, and again every 30 seconds
+until it exits 0, for at most `quiet.settle_minutes` (default 30): a
+project's way of waiting out, say, a deploy that was building before the
+hold. The command has FORGE_QUIET_HOLDER, FORGE_QUIET_MINUTES,
+FORGE_QUIET_UNTIL and FORGE_QUIET_DIR set; a `forge-` name runs from
+this installation and anything else from the configuration's checkout.
+It is run only after the hold is written, so nothing new starts while
+it waits. Exit 1 means busy; any other failure is an error, said as
+one, and three in a row end the wait. Settling doesn't spend the
+hold's minutes: the hold is renewed while it waits, and taken again
+for its full minutes once settled. `--no-settle` skips it.
+**release** drops a hold.
+**status** lists the live holds, soonest to end first, and is what a job
+calls before heavy work:
+
+    forge-quiet status --wait 180 || echo "still held; going ahead"
+
+**Untimed work** (designs/0020): with `quiet.untimed.enabled`, hold
+also handles the scopes `forge-untimed` runs work in, other than the
+holder's own, once the hold is written and before the settle command:
+it freezes every `freeze` scope and pauses its containers, stops every
+`stop` scope and its containers, and waits for every `finish` scope to
+end, for at most `quiet.settle_minutes` (renewing the hold, as settling
+does). It then starts a transient user timer that runs **thaw** when the
+hold ends, and again once settled. **thaw** thaws every frozen scope in
+`quiet.untimed.slice` (`--slice`) and unpauses its containers, but only
+while no hold is live; while one is, it starts a timer for when the last
+one ends instead. release and status thaw the same way whenever they
+find no live hold, so a holder that dies can't leave work frozen.
+
+The holder is `--as`, else $FORGE_AGENT. The directory is `--dir`, else
+$FORGE_QUIET_DIR, else the configuration's `quiet.dir`; with none of
+them nothing is ever held, and `status` says so and exits 0.
+
+Exit status:
+
+    0   hold and release: done; status: no hold is live (after
+        --wait, the holds ended in time)
+    1   status: a hold is live (after --wait, still, when it ran out)
+    2   bad arguments, or no holder for hold or release
+    3   hold: the hold is taken, but the settle command still fails at
+        the end of settle_minutes, or failed with an error three times
+        in a row (its last output is printed), or `finish` work was still
+        running at the end of settle_minutes; what to do then, wait,
+        go ahead or release, is the holder's call
+"""
+
+import argparse
+import datetime
+import math
+import os
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+from agent_forge import config, proc, quiet, untimed  # noqa: E402
+
+PROG = "forge-quiet"
+# How often --wait looks again, and the settle command is run again.
+POLL_S = 30
+DEFAULT_SETTLE_MINUTES = 30
+# The longest one run of the settle command may take.
+SETTLE_RUN_S = 120
+# A settle command's exit status for "busy"; anything else but 0 is an
+# error, and this many in a row end the wait.
+SETTLE_BUSY = 1
+SETTLE_ERRORS = 3
+BIN = os.path.dirname(os.path.realpath(__file__))
+# How long after a hold's end its thaw timer fires, so that the hold is
+# over by then.
+THAW_SLACK_S = 5
+
+
+def now_utc():
+    return datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+
+
+def settings(args, environ):
+    """(directory or None, the quiet section, the checkout or None) from
+    the arguments, the environment and the configuration, in that
+    order."""
+    folder = args.dir or environ.get("FORGE_QUIET_DIR")
+    section, root = {}, None
+    try:
+        project = config.load_reviewed(environ=environ)
+        section, root = project.section("quiet"), project.root
+    except config.ConfigError:
+        pass
+    folder = folder or section.get("dir")
+    if folder:
+        folder = os.path.expanduser(folder)
+    return folder, section, root
+
+
+def settle_argv(argv, root):
+    """The settle command with its program resolved, as the Merger does
+    a gate's: a forge- name from this installation, anything else from
+    the checkout."""
+    argv = list(argv)
+    tool = argv[0]
+    if os.sep not in tool and tool.startswith("forge-"):
+        argv[0] = os.path.join(BIN, tool)
+    elif root and not os.path.isabs(tool):
+        argv[0] = os.path.join(root, tool)
+    return argv
+
+
+def run_settle(argv, cwd, env):
+    """(exit status, output) of one run; a run that can't start or runs
+    too long fails with a line saying so."""
+    try:
+        got = subprocess.run(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             text=True, errors="replace",
+                             timeout=SETTLE_RUN_S)
+    except subprocess.TimeoutExpired:
+        return 124, "%s: timed out after %ss" % (argv[0], SETTLE_RUN_S)
+    except OSError as err:
+        return 127, "%s: %s" % (argv[0], err)
+    return got.returncode, got.stdout
+
+
+def say(line):
+    """print, flushed: a hold's output often goes to a file, and a
+    holder that is stopped must not lose what it had said."""
+    print(line, flush=True)
+
+
+def settle(section, root, folder, holder, minutes, renew, environ, clock,
+           sleep, out, run):
+    """Run the settle command until it exits 0 or its time runs out.
+    `renew()` takes the hold again for its full minutes from now and
+    returns its end: called before each run, so waiting doesn't use up
+    the hold, and once settled. True once settled."""
+    argv = settle_argv(section["settle"], root)
+    limit = section.get("settle_minutes", DEFAULT_SETTLE_MINUTES)
+    deadline = clock() + datetime.timedelta(minutes=limit)
+    said, errors = None, 0
+    while True:
+        until = renew()
+        env = dict(environ)
+        env.update(FORGE_QUIET_HOLDER=holder, FORGE_QUIET_MINUTES=str(minutes),
+                   FORGE_QUIET_UNTIL=quiet.stamp(until),
+                   FORGE_QUIET_DIR=folder)
+        status, text = run(argv, root, env)
+        if status == 0:
+            until = renew()
+            out("settled; held by %s until %s" % (holder, quiet.stamp(until)))
+            return True
+        text = (text or "").strip() or "exit %d" % status
+        if status == SETTLE_BUSY:
+            errors = 0
+        else:
+            errors += 1
+            text = "settle error (exit %d): %s" % (status, text)
+            if errors >= SETTLE_ERRORS:
+                out("%s: the settle command failed %d times in a row; the "
+                    "hold is kept:\n%s" % (PROG, errors, text))
+                return False
+        if clock() >= deadline:
+            out("%s: not settled after %d minutes; the hold is kept:\n%s"
+                % (PROG, limit, text))
+            return False
+        if text != said:
+            out("settling: " + text)
+            said = text
+        sleep(min(POLL_S, max(1, (deadline - clock()).total_seconds())))
+
+
+def arm(sh, environ, folder, slice_, until, clock, out):
+    """A transient user timer that runs `thaw` just after `until`. One
+    per end time: arming the same end twice starts one timer."""
+    seconds = max(1, math.ceil((until - clock()).total_seconds())) + \
+        THAW_SLACK_S
+    unit = "forge-quiet-thaw-" + until.astimezone(
+        datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    got = sh(untimed.bus_env(environ) + [
+        "systemd-run", "--user", "--quiet", "--collect", "--unit=" + unit,
+        "--on-active=%ds" % seconds, "--timer-property=AccuracySec=1s",
+        "--", sys.executable, os.path.join(BIN, PROG), "--dir", folder,
+        "thaw", "--slice", slice_], timeout=untimed.RUN_S)
+    text = (got.stderr or got.stdout or "").strip()
+    if got.returncode != 0 and "already" not in text:
+        out("%s: no thaw timer (%s); release or status will thaw"
+            % (PROG, text or "exit %d" % got.returncode))
+
+
+def thaw(sh, environ, folder, slice_, clock, out):
+    """Thaw if no hold is live; while one is, arm a timer for the end of
+    the last one, if anything is frozen."""
+    holds = quiet.live(folder, clock())
+    if not holds:
+        untimed.thaw(sh, environ, slice_, out)
+    elif untimed.frozen(sh, environ, slice_):
+        arm(sh, environ, folder, slice_, max(h[1] for h in holds), clock,
+            out)
+    return holds
+
+
+def finish_untimed(names, sh, environ, section, renew, clock, sleep, out):
+    """Wait for the `finish` scopes to end, renewing the hold; True once
+    they have, False if some still run after settle_minutes."""
+    limit = section.get("settle_minutes", DEFAULT_SETTLE_MINUTES)
+    deadline = clock() + datetime.timedelta(minutes=limit)
+    said = None
+    while True:
+        left = untimed.pending(sh, environ, names)
+        if not left:
+            if said:
+                renew()
+                out("untimed: finished")
+            return True
+        if clock() >= deadline:
+            out("%s: untimed work still running after %d minutes; the hold "
+                "is kept: %s" % (PROG, limit, ", ".join(left)))
+            return False
+        text = "untimed: waiting for %s to finish" % ", ".join(left)
+        if text != said:
+            out(text)
+            said = text
+        sleep(min(POLL_S, max(1, (deadline - clock()).total_seconds())))
+        renew()
+
+
+def main(argv=None, environ=None, clock=now_utc, sleep=time.sleep,
+         out=say, run=run_settle, sh=proc.sh):
+    environ = os.environ if environ is None else environ
+    parser = argparse.ArgumentParser(prog=PROG, description=(
+        "Hold a shared host quiet, or ask whether it is held."))
+    parser.add_argument("--dir", help="the quiet directory (default "
+                        "$FORGE_QUIET_DIR, else the configuration's "
+                        "quiet.dir)")
+    sub = parser.add_subparsers(dest="command", required=True)
+    held = sub.add_parser("hold", help="take or replace your hold")
+    held.add_argument("minutes", type=int)
+    held.add_argument("reason", nargs="+")
+    held.add_argument("--as", dest="holder")
+    held.add_argument("--no-settle", action="store_true", help=(
+        "don't run the configuration's quiet.settle command"))
+    gone = sub.add_parser("release", help="drop your hold")
+    gone.add_argument("--as", dest="holder")
+    status = sub.add_parser("status", help="list the live holds")
+    status.add_argument("--wait", type=int, metavar="MINUTES", help=(
+        "wait up to this long for every hold to end"))
+    thawed = sub.add_parser("thaw", help=(
+        "thaw frozen untimed work, if no hold is live"))
+    thawed.add_argument("--slice", help="the untimed work's slice (default "
+                        "quiet.untimed.slice, else forge-untimed.slice)")
+    args = parser.parse_args(argv)
+    folder, section, root = settings(args, environ)
+    keys = untimed.settings(section)
+    if args.command == "thaw":
+        if not folder:
+            out("no quiet directory is configured: nothing is held")
+            return 0
+        holds = thaw(sh, environ, folder, args.slice or keys["slice"], clock,
+                     out)
+        for line in quiet.describe(holds):
+            out("held: " + line)
+        return 1 if holds else 0
+
+    if args.command == "status":
+        if not folder:
+            out("no quiet directory is configured: nothing is held")
+            return 0
+        deadline = None if args.wait is None else \
+            clock() + datetime.timedelta(minutes=args.wait)
+        while True:
+            holds = quiet.live(folder, clock())
+            if not holds:
+                if keys["enabled"]:
+                    untimed.thaw(sh, environ, keys["slice"], out)
+                out("quiet: no hold is live")
+                return 0
+            if deadline is None or clock() >= deadline:
+                for line in quiet.describe(holds):
+                    out("held: " + line)
+                return 1
+            sleep(min(POLL_S, max(1, (deadline - clock()).total_seconds())))
+
+    holder = args.holder or environ.get("FORGE_AGENT")
+    if not holder:
+        out("%s: no holder: pass --as or set FORGE_AGENT" % PROG)
+        return 2
+    if not folder:
+        out("%s: no quiet directory: pass --dir, set FORGE_QUIET_DIR or "
+            "the configuration's quiet.dir" % PROG)
+        return 2
+    try:
+        if args.command == "hold":
+            def renew():
+                return quiet.hold(folder, holder, args.minutes,
+                                  " ".join(args.reason), clock(),
+                                  section.get("max_minutes"))
+            until = renew()
+            out("held by %s until %s" % (holder, quiet.stamp(until)))
+            done = True
+            if keys["enabled"]:
+                names = untimed.hold(sh, environ, keys["slice"], holder, out)
+                if untimed.frozen(sh, environ, keys["slice"]):
+                    arm(sh, environ, folder, keys["slice"], until, clock,
+                        out)
+                done = finish_untimed(names, sh, environ, section, renew,
+                                      clock, sleep, out)
+            if section.get("settle") and not args.no_settle:
+                done = settle(section, root, folder, holder, args.minutes,
+                              renew, environ, clock, sleep, out, run) \
+                    and done
+            mine = [h[1] for h in quiet.live(folder, clock())
+                    if h[0] == holder]
+            if keys["enabled"] and mine and \
+                    untimed.frozen(sh, environ, keys["slice"]):
+                arm(sh, environ, folder, keys["slice"], mine[0], clock, out)
+            if not done:
+                return 3
+        else:
+            if quiet.release(folder, holder):
+                out("released %s's hold" % holder)
+            else:
+                out("%s had no hold" % holder)
+            if keys["enabled"]:
+                thaw(sh, environ, folder, keys["slice"], clock, out)
+    except ValueError as err:
+        out("%s: %s" % (PROG, err))
+        return 2
+    except OSError as err:
+        out("%s: %s: %s" % (PROG, folder, err))
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

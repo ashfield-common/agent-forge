@@ -1,0 +1,147 @@
+{
+  "project": "agent-forge",
+  "repo": "ashfield-common/agent-forge",
+  "owner": "abligh",
+  "key_dir": "~/agent-keys/agent-forge",
+  "naming": {
+    "app_slug_suffix": "commonagent"
+  },
+  "agents": {
+    "XMPPEngineer": {
+      "app_id": 5111152,
+      "installation_id": 165866872
+    },
+    "AgentForgeReviewer": {
+      "app_id": 6057384,
+      "installation_id": 188989895,
+      "kind": "reviewer",
+      "slug": "agentforgereviewer",
+      "key": "AgentForgeReviewer.pem"
+    },
+    "AgentForgeEngineer": {
+      "app_id": 6057412,
+      "installation_id": 188989793,
+      "slug": "agentforgeengineer",
+      "key": "AgentForgeEngineer.pem"
+    }
+  },
+  "merge": {
+    "merger": "Merger",
+    "ci_workflow": "",
+    "approval": "reviewer",
+    "own_head_green": true,
+    "stall_minutes": 30,
+    "stall_alert": {
+      "tell": [
+        "XMPPEngineer"
+      ],
+      "retell_minutes": 30
+    }
+  },
+  "checks": {
+    "context": "build-and-test",
+    "poster": "Merger",
+    "slots": 1,
+    "memory_max": "8G",
+    "step_timeout_minutes": 20,
+    "steps": [
+      {
+        "name": "test",
+        "run": [
+          "env",
+          "-u",
+          "GH_TOKEN",
+          "make",
+          "test"
+        ]
+      }
+    ]
+  },
+  "relay": {
+    "url": "http://127.0.0.1:8788"
+  },
+  "labels": {
+    "urgent": "urgent",
+    "bug": "bug"
+  },
+  "router": {
+    "idle_offer": {
+      "idle_minutes": 3,
+      "shell_minutes": 5,
+      "retell_minutes": 30
+    },
+    "merge_notice": {
+      "window_minutes": 30
+    },
+    "stuck": {
+      "retarget": true,
+      "self_blocked": true,
+      "draft_hours": 2
+    },
+    "red_first": {
+      "fallback_hours": 2
+    },
+    "issue_blocked_by": "agents",
+    "quiet_labels": [
+      "Status:waiting-backlog"
+    ],
+    "owners": {
+      "triage": "XMPPEngineer"
+    },
+    "busy_backlog": {
+      "untouched_hours": 6,
+      "per_day": 2
+    }
+  },
+  "machinery": {
+    "Merger": {
+      "app_id": 6057391,
+      "installation_id": 188990003,
+      "slug": "agentforgemerger",
+      "key": "AgentForgeMerger.pem"
+    }
+  },
+  "receiver": {
+    "address": "0.0.0.0",
+    "port": 8790,
+    "path": "/agent-forge-hook",
+    "secret_file": "~/.config/agent-forge/agent-forge/receiver-secret",
+    "ticks": {
+      "pull_request": [
+        [
+          "forge-pr-check",
+          "--post"
+        ],
+        [
+          "forge-merger"
+        ]
+      ],
+      "pull_request_review": [
+        [
+          "forge-merger"
+        ]
+      ],
+      "status": [
+        [
+          "forge-merger"
+        ]
+      ],
+      "check_suite": [
+        [
+          "forge-merger"
+        ]
+      ],
+      "push": [
+        [
+          "forge-merger"
+        ]
+      ]
+    },
+    "route": [
+      "forge-router",
+      "--send",
+      "--only",
+      "{items}"
+    ]
+  }
+}
