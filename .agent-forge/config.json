@@ -4,7 +4,7 @@
   "owner": "abligh",
   "key_dir": "~/agent-keys/agent-forge",
   "naming": {
-    "app_slug_suffix": "amonagent"
+    "app_slug_suffix": "commonagent"
   },
   "agents": {
     "XMPPEngineer": {
