@@ -66,6 +66,7 @@ The configuration check refuses `merge.bases` together with any of:
 `merge.resolve`, `merge.union`, or a gate tier of `"train"`. Each of
 these reads the default branch's tip in ways v1 doesn't carry to
 other bases. A later amendment can lift one at a time.
+`checks.merge_default` is refused too (see forge-pr-check below).
 
 ### The Merger
 
@@ -113,18 +114,30 @@ they name the default branch today.
 
 ### forge-pr-check
 
-forge-pr-check reads `merge.bases` from the same configuration. For a
-pull request on a listed base:
+forge-pr-check builds a pull request's head as it is (`prepare`
+checks the head out, whatever its base), so a project with a build
+check needs no change to have heads on a listed base checked. What
+reads the default branch:
 
-- **No carried verdict.** A head that only merges its base is run, not
-  carried, in v1. Carrying it would need the base's tip in the check's
-  checkout, which the slots don't fetch today.
-- **Changed paths** are `git diff --name-only --no-renames
-  origin/<base>...<head>`, fetching the base when the checkout lacks
-  it. When git can't say, GitHub's files list is used, as today. That
-  list is already against the pull request's base.
+- **`checks.merge_default`** (designs/0007) builds the head merged
+  with the default branch's tip, which is wrong for a listed base. The
+  configuration check refuses it alongside `merge.bases` in v1.
+- **The carried verdict** (a head that only merges in a commit already
+  in the default branch keeps its parent's verdict) still asks whether
+  the merged-in parent is in the default branch. A merge of a listed
+  base usually isn't, so that head is run, not carried. That is slower
+  but not looser, and it needs no change.
+- **Changed paths** (`git_changed_paths`, `tree_changes`) diff the
+  head against its merge base with the default branch. For a head on
+  a listed base, that is its own change plus the base's divergence: a
+  superset. Instances scoped by path, and steps skipped by their
+  traced paths, may run more than they need, never less. v1 leaves
+  them as they are; a later amendment can diff against the base.
 - Everything else (reviewed heads, armed labels, cache faults, the
-  early label) is per head and needs no change.
+  early label) is per head.
+
+forge-pr-check needs no code change in v1. The refusal of
+`merge_default` is in the shared configuration check.
 
 ## Tests
 
@@ -141,12 +154,13 @@ pull request on a listed base:
   own, nor a merge of the default branch; green merges.
 - Tick: a pull request on a listed base merges into it and isn't
   retargeted; a red default branch doesn't hold it.
-- forge-pr-check: no carried verdict for a listed base; changed paths
-  are diffed against the base.
+- Config: `merge.bases` with `checks.merge_default` is a problem.
+- forge-pr-check: a head on a listed base, built as it is, posts its
+  verdict as any other.
 - `make replay-compare` shows no change with `merge.bases` unset.
 
 ## Docs
 
-`docs/config.md`: the `merge.bases` row, the refused combinations,
-and forge-pr-check's use of it. `docs/tools/forge-merger.md`: a
+`docs/config.md`: the `merge.bases` row and the refused combinations,
+`checks.merge_default` among them. `docs/tools/forge-merger.md`: a
 paragraph on long-lived bases.
