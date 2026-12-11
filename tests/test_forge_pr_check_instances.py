@@ -13,6 +13,7 @@ from tests import test_forge_pr_check as base
 from tests.test_forge_pr_check import T0, StateCase, is_mint, pc
 
 MAC_STEPS = [{"name": "mac", "run": ["make", "mac"]}]
+SHA_OLD = "c" * 40  # a head before the one under test
 
 
 def with_mac(**block):
@@ -826,6 +827,7 @@ class ReviewedHeads(ReviewedCase):
     def test_an_armed_label_older_than_the_head_doesnt_release_it(self):
         # agent-forge #665: a label left on from an earlier head (a
         # reviewer's waiter that died) isn't a review of this one.
+        self.comments[7] = [(self.REVIEWER, markers.armed_text(SHA_OLD))]
         self.labelled[7] = "2026-10-09T11:00:00Z"
         self.tick([(7, base.SHA_A, "false", ["Review:armed"])])
         self.assertEqual(self.spawned, [])
@@ -842,6 +844,7 @@ class ReviewedHeads(ReviewedCase):
 
     def test_a_new_head_under_a_label_from_the_last_one_is_stale(self):
         # The label went on at 12:05 for SHA_A; SHA_B arrives at 12:10.
+        self.comments[7] = [(self.REVIEWER, markers.armed_text(base.SHA_A))]
         self.tick([(7, base.SHA_A, "false", ["Review:armed"])])
         self.assertEqual([s[1] for s in self.spawned], [base.SHA_A])
         later = T0 + datetime.timedelta(minutes=10)
@@ -852,6 +855,7 @@ class ReviewedHeads(ReviewedCase):
     def test_arrival_is_never_a_time_the_author_sets(self):
         # Only this instance's first sighting times a head: nothing about
         # the commit is read, so a backdated commit changes nothing.
+        self.comments[7] = [(self.REVIEWER, markers.armed_text(SHA_OLD))]
         later = T0 + datetime.timedelta(minutes=10)
         self.tick([(7, base.SHA_A, "false", ["Review:armed"])], when=later)
         self.assertEqual(self.spawned, [])
@@ -860,9 +864,12 @@ class ReviewedHeads(ReviewedCase):
                                  for a in c["args"])])
 
     def test_the_label_put_on_again_releases_it(self):
+        self.comments[7] = [(self.REVIEWER, markers.armed_text(SHA_OLD))]
         self.labelled[7] = "2026-10-09T11:00:00Z"
         self.tick([(7, base.SHA_A, "false", ["Review:armed"])])
         self.labelled[7] = "2026-10-09T12:03:00Z"
+        self.comments[7].append((self.REVIEWER,
+                                 markers.armed_text(base.SHA_A)))
         self.tick([(7, base.SHA_A, "false", ["Review:armed"])],
                   when=T0 + pc.APPROVED_FRESH)
         self.assertEqual([s[1] for s in self.spawned], [base.SHA_A])
@@ -875,6 +882,7 @@ class ReviewedHeads(ReviewedCase):
         # that it was open when the record began, so its reviewer puts
         # the label on again, once, and that label counts (#740).
         os.remove(os.path.join(self.state_dir, pc.ARMED_FILE))
+        self.comments[7] = [(self.REVIEWER, markers.armed_text(SHA_OLD))]
         self.labelled[7] = "2026-10-09T11:55:00Z"
         self.tick([(7, base.SHA_A, "false", ["Review:armed"])])
         self.assertEqual(self.spawned, [])
@@ -884,6 +892,8 @@ class ReviewedHeads(ReviewedCase):
             "(before 2026-10-09T12:00:00Z); not counted"])
         # Put on again after the record began: it counts.
         self.labelled[7] = "2026-10-09T12:07:00Z"
+        self.comments[7].append((self.REVIEWER,
+                                 markers.armed_text(base.SHA_A)))
         self.tick([(7, base.SHA_A, "false", ["Review:armed"])],
                   when=T0 + pc.APPROVED_FRESH)
         self.assertEqual([s[1] for s in self.spawned], [base.SHA_A])
@@ -894,10 +904,33 @@ class ReviewedHeads(ReviewedCase):
         # The record's first tick: a label at that very moment isn't
         # after it, so it can't have gone on after the head.
         os.remove(os.path.join(self.state_dir, pc.ARMED_FILE))
+        self.comments[7] = [(self.REVIEWER, markers.armed_text(SHA_OLD))]
         self.labelled[7] = pc.iso(T0)
         self.tick([(7, base.SHA_A, "false", ["Review:armed"])])
         self.assertEqual(self.spawned, [])
         self.assertEqual(len(self.said("ARMED-STALE")), 1)
+
+    def test_an_arm_naming_the_head_counts_though_it_beat_the_poll(self):
+        # agent-forge #825: the reviewer armed 4 seconds before this
+        # instance first saw the head. Its comment names the head, which
+        # binds the label to it, so it isn't stale.
+        self.labelled[7] = pc.iso(T0 - datetime.timedelta(seconds=4))
+        self.comments[7] = [(self.REVIEWER, markers.armed_text(base.SHA_A))]
+        self.tick([(7, base.SHA_A, "false", ["Review:armed"])])
+        self.assertEqual([s[1] for s in self.spawned], [base.SHA_A])
+        self.assertEqual(self.said("RELEASED"), [
+            "RELEASED mac #7 aaaaaaaaaa: armed"])
+        self.assertEqual(self.said("ARMED-STALE"), [])
+
+    def test_an_early_arm_naming_another_head_is_stale(self):
+        # The same race, but the comment names an earlier head: the
+        # label is the earlier head's, still not a review of this one.
+        self.labelled[7] = pc.iso(T0 - datetime.timedelta(seconds=4))
+        self.comments[7] = [(self.REVIEWER, markers.armed_text(SHA_OLD))]
+        self.tick([(7, base.SHA_A, "false", ["Review:armed"])])
+        self.assertEqual(self.spawned, [])
+        self.assertEqual(len(self.said("ARMED-STALE")), 1)
+        self.assertEqual(self.said("ARMED-UNBOUND"), [])
 
     def test_a_fresh_answer_is_kept_and_not_asked_again(self):
         self.tick([(7, base.SHA_A, "false", ["Review:armed"]),
