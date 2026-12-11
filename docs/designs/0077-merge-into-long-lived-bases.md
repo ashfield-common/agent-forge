@@ -51,7 +51,10 @@ that need those are refused alongside `merge.bases`. Off by default.
 ### The setting
 
 `merge.bases`: a list of branch names or globs (fnmatch, case
-sensitive). Default none: today's behaviour. A pull request is **on a
+sensitive). Default none: today's behaviour. The default branch is
+the project's `default_branch` setting, as today (`main` unless set),
+so a repository whose default is `master` sets that; nothing here
+assumes the name. A pull request is **on a
 listed base** when its base is not the default branch, its base matches
 an entry, and its base is not another open pull request's head branch
 in the same repository. A base that is another pull request's head
@@ -76,10 +79,16 @@ uses it everywhere `decide` uses the default branch's:
    stops holding it as `based on <base>`.
 2. **The approval must cover the head.** `covers_head` and
    `review_paths` use the base's ref, so an approval at an older head
-   counts only when everything since is a merge of **that base** (the
-   Merger's own updates). A merge of the default branch, or of any
-   other branch, into such a pull request is new code, and goes back
-   to the reviewer as today.
+   counts only when everything since is a merge of **that base**.
+   As today on the default branch, each such commit must have exactly
+   two parents, one of them in the base, and a tree equal to git's
+   clean merge of the two (`git merge-tree --write-tree`), whoever
+   made it. So a hand-made merge that carries a change of its own isn't
+   covered. The exceptions to that rule (a stack's based merge,
+   `resolve`'s regenerated files, `union`) come only with settings v1
+   refuses. A merge of the default branch, or of any other branch,
+   into such a pull request is new code, and goes back to the reviewer
+   as today.
 3. **Behind and conflicts.** It is behind when the base's tip isn't in
    its head; the update is GitHub's update-branch, which merges the
    pull request's own base. A conflict with the base goes back to the
@@ -127,8 +136,9 @@ pull request on a listed base:
   `Blocked-by:` still hold it.
 - `decide` with a listed base: behind gives UPDATE; a conflict with the
   base goes back to the author naming it; a head already in the base
-  is skipped; an approval at an older head covers a merge of the base
-  but not a merge of the default branch; green merges.
+  is skipped; an approval at an older head covers a clean merge of
+  the base, but not a merge of the base that carries a change of its
+  own, nor a merge of the default branch; green merges.
 - Tick: a pull request on a listed base merges into it and isn't
   retargeted; a red default branch doesn't hold it.
 - forge-pr-check: no carried verdict for a listed base; changed paths
