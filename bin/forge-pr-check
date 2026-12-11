@@ -2719,20 +2719,26 @@ def fresh_armed(heads, state_dir, token, when, run=sh, out=print):
             elif labeled is not None:
                 timely = arrived is not None and labeled > parse(arrived)
                 entry["fresh"] = timely
+                bound = False
                 if by not in REVIEWER_LOGINS:
                     # The owner's: it orders, but releases nothing (#578).
                     entry["owner"] = True
-                elif timely:
+                else:
                     # designs/0072: only for a head the reviewer named.
+                    # A comment naming this very head binds the label to
+                    # it, whenever the label went on: a reviewer who arms
+                    # in the seconds between a push and this instance's
+                    # first sight of the head isn't stale (#825).
                     named = armed_named(pr, by, token, run)
-                    entry["fresh"] = named is not None and sha in named
-                    if named is not None and not entry["fresh"] \
+                    bound = named is not None and sha in named
+                    entry["fresh"] = bound
+                    if timely and named is not None and not bound \
                             and not was.get("logged"):
                         log(state_dir, "ARMED-UNBOUND #%d %s: %s put on by "
                             "%s, who named no armed head here; not counted"
                             % (pr, sha[:10], ARMED_LABEL, got[0]), when, out)
                         entry["logged"] = True
-                if not timely and not was.get("logged"):
+                if not timely and not bound and not was.get("logged"):
                     log(state_dir, "ARMED-STALE #%d %s: %s put on at %s, "
                         "not after the head was first seen (%s); not "
                         "counted" % (pr, sha[:10], ARMED_LABEL,
