@@ -80,7 +80,7 @@ sys.path.insert(0, os.path.dirname(HERE))
 from agent_forge import config, locks  # noqa: E402
 
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
-DEFAULT_URL = "https://github.com/abligh/agent-forge.git"
+DEFAULT_URL = "https://github.com/ashfield-opensource/agent-forge.git"
 PIN_NAME = os.path.join(config.CONFIG_DIR, "pin")
 GIT_TIMEOUT_S = 120
 # Releases live in <install> + VERSIONS_SUFFIX with --versions.

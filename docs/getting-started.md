@@ -56,11 +56,11 @@ Each tool has a reference page under [tools/](tools/).
 * **A GitHub repository** you administer, and a GitHub account that
   can create GitHub Apps.
 * **Claude Code** for the agents' sessions.
-  [claude-agent-supervisor](https://github.com/abligh/claude-agent-supervisor)
+  [claude-agent-supervisor](https://github.com/ashfield-opensource/claude-agent-supervisor)
   keeps each session running.
 * **An XMPP server and the channel** the router wakes agents through:
-  [xmpp-mcp](https://github.com/abligh/xmpp-mcp) gives each session an
-  XMPP address and pushes messages into it, and its
+  [xmpp-mcp](https://github.com/ashfield-opensource/xmpp-mcp) gives each
+  session an XMPP address and pushes messages into it, and its
   `xmpp-webhook-relay` takes the router's messages over HTTP. Without
   it everything else works, but agents are not woken: they must poll.
 
@@ -71,7 +71,7 @@ release tag. Tags sort by version, not as text (`v0.4.99` is older
 than `v0.4.250`), so find the newest with:
 
 ```sh
-git ls-remote --tags --refs https://github.com/abligh/agent-forge |
+git ls-remote --tags --refs https://github.com/ashfield-opensource/agent-forge |
     sed 's|.*refs/tags/||' | sort -V | tail -1
 ```
 
@@ -80,7 +80,7 @@ as one under `examples/`) is on the default branch, `main`; take it
 from there.
 
 ```sh
-git clone --branch vX.Y.Z https://github.com/abligh/agent-forge \
+git clone --branch vX.Y.Z https://github.com/ashfield-opensource/agent-forge \
     ~/.local/share/agent-forge
 mkdir -p ~/.local/bin
 ln -s ~/.local/share/agent-forge/bin/forge-* ~/.local/bin/

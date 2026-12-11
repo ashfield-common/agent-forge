@@ -18,10 +18,11 @@ every option it takes.
   in its own repository; nothing project-specific lives here.
 * Installed per host, at a pinned version.
 
-Companions: [claude-agent-supervisor](https://github.com/abligh/claude-agent-supervisor)
+Companions:
+[claude-agent-supervisor](https://github.com/ashfield-opensource/claude-agent-supervisor)
 keeps each agent's Claude Code session running, and
-[xmpp-mcp](https://github.com/abligh/xmpp-mcp) is the chat channel the
-router wakes agents through.
+[xmpp-mcp](https://github.com/ashfield-opensource/xmpp-mcp) is the chat
+channel the router wakes agents through.
 
 ## Layout
 
@@ -88,7 +89,7 @@ needed. Each project then adds `.agent-forge/config.json`
 ([docs/config.md](docs/config.md)) and checks it:
 
 ```sh
-git clone --branch vX.Y.Z https://github.com/abligh/agent-forge ~/.local/share/agent-forge
+git clone --branch vX.Y.Z https://github.com/ashfield-opensource/agent-forge ~/.local/share/agent-forge
 ln -s ~/.local/share/agent-forge/bin/forge-* ~/.local/bin/
 cd ~/my-project && forge-config check
 ```
