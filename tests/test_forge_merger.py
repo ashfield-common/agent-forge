@@ -289,6 +289,65 @@ class SaidSince(unittest.TestCase):
         self.assertEqual([s[0] for s in got], [PEER, REVIEWER])
 
 
+class RebasedSince(unittest.TestCase):
+    """An approval is of the diff against the base the pull request
+    had then."""
+
+    def moved(self, item, who=AUTHOR, at=T2, old="feature-x", new="main"):
+        item.setdefault("timelineItems", {"nodes": []})["nodes"].append(
+            {"createdAt": at, "actor": {"login": who},
+             "previousRefName": old, "currentRefName": new})
+        return item
+
+    def test_a_retarget_after_the_approval_holds_it(self):
+        # Approved on a branch of unreviewed commits, then retargeted to
+        # the default branch: the approval doesn't carry over.
+        item = self.moved(pr())
+        approval, why = m.eligible(item, set())
+        self.assertIsNone(approval)
+        self.assertEqual(why, "change of base from `feature-x` to `main` "
+                         "by %s at %s, after the approval" % (AUTHOR, T2))
+
+    def test_anyones_retarget_counts_the_authors_too(self):
+        for who in (AUTHOR, AUTHOR + "[bot]", PEER, REVIEWER):
+            self.assertEqual(len(m.rebased_since(
+                self.moved(pr(), who=who), review(REVIEWER))), 1, who)
+
+    def test_a_retarget_before_the_approval_doesnt(self):
+        for at in (T0, T1):
+            approval, why = m.eligible(self.moved(pr(), at=at), set())
+            self.assertIsNotNone(approval, at)
+
+    def test_an_approval_after_the_retarget_counts(self):
+        item = self.moved(pr(reviews=[review(REVIEWER, at=T3)]))
+        approval, why = m.eligible(item, set())
+        self.assertIsNotNone(approval)
+
+    def test_the_mergers_own_stack_retarget_doesnt(self):
+        # RETARGET moves a stack's layer to main after the layer below
+        # merged: its diff against main is the one approved.
+        item = self.moved(pr(), who=m.MERGER_LOGIN + "[bot]")
+        self.assertIsNotNone(m.eligible(item, set())[0])
+
+    def test_a_head_approving_itself_has_no_reviewer_to_ask(self):
+        green = {"submittedAt": T1, "green": True}
+        self.assertEqual(m.rebased_since(self.moved(pr()), green), [])
+
+    def test_no_timeline_is_no_change(self):
+        self.assertEqual(m.rebased_since(pr(), review(REVIEWER)), [])
+        item = dict(pr(), timelineItems=None)
+        self.assertEqual(m.rebased_since(item, review(REVIEWER)), [])
+
+    def test_the_text_asks_the_approver_to_review_against_the_new_base(self):
+        text = m.spoken_text(review(REVIEWER), (
+            AUTHOR, T2, m.BASE_CHANGE_KIND % ("feature-x", "main")))
+        self.assertTrue(text.startswith("Not-a-review\n\nHolding this: %s "
+                                        "changed its base from `feature-x` "
+                                        "to `main` at %s" % (AUTHOR, T2)))
+        self.assertIn("please review it against `main`", text)
+        self.assertTrue(text.endswith("— Merger"))
+
+
 class Eligible(unittest.TestCase):
 
     def test_an_approved_quiet_pull_request_is_eligible(self):
@@ -2389,6 +2448,22 @@ class Tick(Decide):
         self.assertEqual(record["spoken"][0],
                          {"pr": 7, "approved": T2, "said": T3,
                           "result": "done"})
+
+    def test_a_change_of_base_is_said_once_to_the_approver(self):
+        held = pr(7, T0)
+        held["timelineItems"] = {"nodes": [{
+            "createdAt": T2, "actor": {"login": AUTHOR},
+            "previousRefName": "feature-x", "currentRefName": "main"}]}
+        record, _ = self.tick([held], live=True)
+        self.assertEqual(record["held"]["7"], "change of base from "
+                         "`feature-x` to `main` by %s at %s, after the "
+                         "approval" % (AUTHOR, T2))
+        self.assertEqual(record["spoken"][0]["result"], "done")
+        [said] = self.spoken_writes()
+        self.assertIn("changed its base from `feature-x` to `main`",
+                      said["body"])
+        record, _ = self.tick([held], live=True)
+        self.assertEqual(record["spoken"][0]["result"], "already said")
 
     def test_a_draft_or_a_released_hold_says_nothing(self):
         record, _ = self.tick([pr(7, T0, draft=True,
