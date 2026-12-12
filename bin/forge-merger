@@ -325,6 +325,14 @@ reviewer's again, until a newer approval. The Merger says so on the
 pull request, once per approval and remark (`HELD_FILE`), so the
 approver knows the hold is theirs to lift.
 
+**A change of base since the approval holds it too.** Approving a head
+approves its diff against the base it had then; retargeted since, it
+would bring in whatever the old base had and the new one lacks,
+unreviewed. So a newer `base_ref_changed` event on its timeline, by
+anyone, the author included, holds it as a remark would, and is said
+the same way. Only the Merger's own `RETARGET` of a stack's layer
+doesn't count.
+
 **A standing request for changes holds it.** A reviewer's (the
 owner's, or anyone's who can push to the repository) newest verdict, `APPROVED`, `CHANGES_REQUESTED` or
 `DISMISSED`, that is `CHANGES_REQUESTED` stands until that reviewer
@@ -955,6 +963,8 @@ APPROVERS = {}
 # Authors whose comments don't count as "said since the approval": the
 # Merger's own App, whose hand-back must not hold what it hands back.
 QUIET_LOGINS = frozenset()
+# The Merger's own login, as `login` gives it.
+MERGER_LOGIN = ""
 # The logins whose request for changes holds a pull request: the
 # reviewers' Apps and the owner (see `changes_requested`).
 CHANGERS = frozenset()
@@ -1478,6 +1488,15 @@ PAIRS_FILE = "conflict-pairs.json"
 HOLD_FILE = "held-conflicting.json"
 # Which holds for a remark after the approval were said, per pull request.
 HELD_FILE = "held-said.json"
+# A change of base after the approval, as the kind of remark
+# `rebased_since` gives, and what the Merger says on it.
+BASE_CHANGE_KIND = "change of base from `%s` to `%s`"
+BASE_CHANGE_RE = re.compile(r"^change of base from `(.*)` to `(.*)`$")
+BASE_CHANGE_TEXT = (
+    "Not-a-review\n\nHolding this: %s changed its base from `%s` to "
+    "`%s` at %s, after %s's approval, which was of its diff against "
+    "`%s`. A newer approval releases it, so %s, please review it against "
+    "`%s` and approve again if it's right.\n\n%s")
 # agent-forge #622: approved pull requests held by a `Defer-until:` that
 # isn't a time, each head and value said once.
 UNDATED_FILE = "held-undated.json"
@@ -1719,6 +1738,7 @@ def configure(project):
     `labels.waiting_on_owner` is the label a long stall gets, and
     `labels.urgent` the label that puts a pull request first."""
     global REPO_SLUG, MAIN, APPROVERS, QUIET_LOGINS, ACT_AS, SIGNATURE
+    global MERGER_LOGIN
     global STATUS_CONTEXT, STATUS_CREATOR, BUILD_HOST, GATE, CI_WORKFLOW
     global POSTER, POSTER_MINT
     global STALL_AFTER, STALL_ALERT, STALL_TELL, STALL_RETELL
@@ -1752,7 +1772,8 @@ def configure(project):
     ACT_AS = merge.get("merger", "Merger")
     SIGNATURE = "— " + ACT_AS
     APPROVERS = {project.slug(n): n for n in project.reviewers()}
-    QUIET_LOGINS = frozenset((project.slug(ACT_AS),))
+    MERGER_LOGIN = project.slug(ACT_AS)
+    QUIET_LOGINS = frozenset((MERGER_LOGIN,))
     CHANGERS = frozenset(APPROVERS) | {project.owner}
     STATUS_CONTEXT = checks.get("context", DEFAULT_CONTEXT)
     STATUS_CREATOR = project.bot_login(checks.get("poster", ACT_AS))
@@ -1963,6 +1984,11 @@ query($owner:String!, $name:String!, $cursor:String) {
         comments(last:100) {
           nodes { databaseId author { login } createdAt body }
         }
+        timelineItems(itemTypes:[BASE_REF_CHANGED_EVENT], last:20) {
+          nodes { ... on BaseRefChangedEvent {
+                    createdAt actor { login } previousRefName
+                    currentRefName } }
+        }
       }
     }
   }
@@ -2094,6 +2120,34 @@ def said_since(pr, approval):
                 continue
             said.append((who or "ghost", when, kind))
     return sorted(said, key=lambda s: s[1])
+
+
+def rebased_since(pr, approval):
+    """Changes of `pr`'s base after `approval`, as (login, time, kind),
+    oldest first. Approving a head approves its diff against the base it
+    had then: retargeted since, it would bring in whatever the old base
+    had and the new one lacks, which nobody reviewed as a change to the
+    new one. So a change of base after the approval holds the pull
+    request as a remark would, and the author's own counts. Only the
+    Merger's own retarget of a stack's layer, after the layer below
+    merged (`RETARGET`), doesn't: that layer's diff is the same against
+    the default branch. A head that approves itself (`merge.approval`
+    "green") has no reviewer to ask."""
+    if approval.get("green"):
+        return []
+    at = approval["submittedAt"]
+    changed = []
+    for event in ((pr.get("timelineItems") or {}).get("nodes") or ()):
+        when = (event or {}).get("createdAt") or ""
+        if when <= at:
+            continue
+        who = login({"author": event.get("actor")})
+        if who == MERGER_LOGIN:
+            continue
+        changed.append((who or "ghost", when, BASE_CHANGE_KIND % (
+            event.get("previousRefName") or "?",
+            event.get("currentRefName") or "?")))
+    return sorted(changed, key=lambda c: c[1])
 
 
 def label_names(pr):
@@ -2271,7 +2325,7 @@ def eligible(pr, open_numbers, now=None, stacked=None, any_base=False):
     approval = approval_of(pr)
     if approval is None:
         return None, "no Reviewer approval"
-    said = said_since(pr, approval)
+    said = said_since(pr, approval) or rebased_since(pr, approval)
     if said:
         who, when, kind = said[0]
         return None, "%s by %s at %s, after the approval" % (kind, who, when)
@@ -6340,6 +6394,11 @@ def spoken_text(approval, remark):
     (login, time, kind) came after `approval`."""
     who, when, kind = remark
     approver = APPROVERS.get(login(approval), login(approval))
+    moved = BASE_CHANGE_RE.match(kind)
+    if moved:
+        return BASE_CHANGE_TEXT % (who, moved.group(1), moved.group(2),
+                                   when, approver, moved.group(1),
+                                   approver, moved.group(2), SIGNATURE)
     return ("Not-a-review\n\nHolding this: %s's %s at %s came after %s's "
             "approval, and anything said after an approval might be an "
             "objection. A newer approval releases it, so %s, if nothing "
@@ -11545,7 +11604,8 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
             m = UNDATED_RE.match(why or "")
             if m and not pr.get("isDraft"):
                 undated[pr["number"]] = m.group(1)
-            said_after = said_since(pr, approval_of(pr))
+            said_after = said_since(pr, approval_of(pr)) \
+                or rebased_since(pr, approval_of(pr))
             if said_after and not pr.get("isDraft"):
                 spoken.append((pr, approval_of(pr), said_after[0]))
     regenerated = (remembered(state_dir, lambda sha, rule: regenerated_in(
