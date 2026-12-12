@@ -7640,8 +7640,9 @@ def quarantine_sessions(state_dir, slot, crates, label, when, paths=(),
     whose every session moves too, whatever its crate, with that
     crate's `.fingerprint` directories beside it (in the same profile),
     so a fault that names no crate, such as a miscompile found only
-    when the tests run, can be reproduced. The crates whose sessions
-    moved are added to `kept`, when given."""
+    when the tests run, can be reproduced. A glob is matched as
+    fnmatch does, so its `*` also matches across `/`. The crates whose
+    sessions moved are added to `kept`, when given."""
     if not crates and not paths:
         return None, 0
     roots = slot_cache_roots(state_dir, slot)
@@ -7675,12 +7676,12 @@ def quarantine_sessions(state_dir, slot, crates, label, when, paths=(),
         if whole:
             moved_fingerprints(root, os.path.dirname(real), crate, dest)
     try:
-        kept = sorted(d for d in os.listdir(base)
-                      if os.path.isdir(os.path.join(base, d))
-                      and not os.path.islink(os.path.join(base, d)))
+        faults = sorted(d for d in os.listdir(base)
+                        if os.path.isdir(os.path.join(base, d))
+                        and not os.path.islink(os.path.join(base, d)))
     except OSError:
-        kept = []
-    for old in kept[:-CACHE_FAULT_KEEP]:
+        faults = []
+    for old in faults[:-CACHE_FAULT_KEEP]:
         shutil.rmtree(os.path.join(base, old), ignore_errors=True)
     if not moved:
         shutil.rmtree(dest, ignore_errors=True)
