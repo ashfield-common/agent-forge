@@ -35,7 +35,7 @@ it every minute is cheap. To see what it would do, run it by hand with
 | --- | --- | --- |
 | `--checkout DIR` | `$FORGE_CRON_CHECKOUT` | The project's cron checkout, whose `.agent-forge/pin` is followed. With neither, the tool exits 2. |
 | `--install DIR` | this installation | The installation to move. When the tool runs from a release inside `<install>.d`, the default is the `<install>` symlink, not the release. |
-| `--url URL` | the repository agent-forge was first published from (`DEFAULT_URL` in the tool) | Where agent-forge is cloned from. An installation whose `origin` is anything else is refused. A trailing `/` or `.git` doesn't count as a difference. An installation cloned from the public repository, as in the README's `git clone`, passes `--url https://github.com/ashfield-opensource/agent-forge.git`. |
+| `--url URL` | the public repository, `https://github.com/ashfield-opensource/agent-forge.git` (`DEFAULT_URL` in the tool) | Where agent-forge is cloned from. An installation whose `origin` is anything else is refused, except one cloned from an earlier address of agent-forge (`MOVED` in the tool): its `origin` is re-pointed to `--url`, a `MOVED:` line says so, and the install goes on. A trailing `/` or `.git` doesn't count as a difference. Passing the default explicitly, as the README's cron lines do, changes nothing. |
 | `--wait SECONDS` | `240` | How long to wait for running jobs to finish before moving the installation in place. Not used by `--versions`, except on its first run (see below). |
 | `--versions` | off | Install each release beside the running one, in `<install>.d/<sha>`, and switch a symlink. Nothing waits for jobs ([designs/0015](../designs/0015-install-beside-never-under.md)). |
 | `--bin DIR` | `~/.local/bin` | Where the host links the tools. New tools get a link here (see below). |
@@ -73,7 +73,8 @@ run still waits for jobs.
 **It refuses rather than guesses.** It exits 2 and touches nothing when:
 
 * the pin isn't a full SHA (`BAD-PIN`);
-* the installation's `origin` isn't `--url` (`FOREIGN`);
+* the installation's `origin` isn't `--url`, nor an earlier address of
+  it (`FOREIGN`);
 * the installation has local changes (`DIRTY`);
 * without `--versions`, the installation is a symlink (`VERSIONED`:
   run with `--versions`);
