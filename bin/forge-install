@@ -80,7 +80,17 @@ sys.path.insert(0, os.path.dirname(HERE))
 from agent_forge import config, locks  # noqa: E402
 
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
-DEFAULT_URL = "https://github.com/abligh/agent-forge.git"
+DEFAULT_URL = "https://github.com/ashfield-opensource/agent-forge.git"
+# Where agent-forge used to be fetched from, and where it's fetched from
+# now. An installation cloned from an old address has the same commits as
+# the new one only once the project pins a commit the new one has (a
+# public mirror's commits differ from its source's), so the move happens
+# here, with the pin: an installation whose origin is a key below, run
+# with --url its value, has its origin re-pointed (`MOVED`) and goes on.
+MOVED = {
+    "https://github.com/abligh/agent-forge": DEFAULT_URL,
+    "https://github.com/ashfield-common/agent-forge": DEFAULT_URL,
+}
 PIN_NAME = os.path.join(config.CONFIG_DIR, "pin")
 GIT_TIMEOUT_S = 120
 # Releases live in <install> + VERSIONS_SUFFIX with --versions.
@@ -90,6 +100,10 @@ VERSIONS_SUFFIX = ".d"
 # for its other locks (FORGE_CRON_LOCK_WAIT_S, 300 by default), has
 # taken that release's lock by then.
 RETIRE_AFTER_S = 600
+
+
+# Lines a step had to say beside its result (MOVED), printed by main.
+SAID = []
 
 
 class Refused(Exception):
@@ -138,9 +152,26 @@ def head(install, run=git):
     return got.stdout.strip().lower() if got.returncode == 0 else ""
 
 
-def check_clone(install, url, run=git):
-    """Refuse an installation that isn't a clean clone of `url`."""
+def moved(origin, url):
+    """Whether `origin` is an old address of `url` (MOVED)."""
+    return any(same_url(origin, old) and same_url(new, url)
+               for old, new in MOVED.items())
+
+
+def check_clone(install, url, run=git, said=None):
+    """Refuse an installation that isn't a clean clone of `url`; one
+    cloned from an old address of it has its origin re-pointed."""
     got = run(["-C", install, "remote", "get-url", "origin"])
+    if got.returncode == 0 and not same_url(got.stdout, url) \
+            and moved(got.stdout, url):
+        old = got.stdout.strip()
+        got = run(["-C", install, "remote", "set-url", "origin", url])
+        if got.returncode != 0:
+            raise Failed("git remote set-url in %s: %s"
+                         % (install, got.stderr.strip()))
+        (SAID if said is None else said).append(
+            "MOVED: %s's origin %s -> %s" % (install, old, url))
+        got = run(["-C", install, "remote", "get-url", "origin"])
     if got.returncode != 0 or not same_url(got.stdout, url):
         raise Refused("FOREIGN: %s's origin is %r, not %s; not touching it"
                       % (install, got.stdout.strip(), url))
@@ -511,8 +542,14 @@ def main(argv=None, run=git, out=print, err=None, environ=None,
                 out("BUSY: another forge-install is running for %s"
                     % install)
                 return 0
-            out(do(install, args.url, pin, args.wait, run, args.dry_run,
-                   clock, nap))
+            del SAID[:]
+            try:
+                line = do(install, args.url, pin, args.wait, run,
+                          args.dry_run, clock, nap)
+            finally:
+                for said in SAID:
+                    out(said)
+            out(line)
             linked = link_new_tools(install, os.path.expanduser(args.bin),
                                     args.dry_run)
             if linked:
