@@ -79,12 +79,14 @@ and this tool checked, never one read afterwards. `Not-a-review` keeps
 it from counting as a review or as speech after an approval. It then
 puts the label on. If the
 label was already there it is taken off first, so that its `labeled`
-event is newer than the head: `forge-pr-check` counts the label only
-when it was put on after the check first saw the head (agent-forge
-#665). It then reads the head again: if it moved while the label went
-on, the label comes off and it refuses (exit 1), so the label never
-stays on a head the reviewer didn't read (agent-forge #732); if taking
-it off fails then, it exits 2 saying the label is on a head nobody
+event is newer than the comment and the head: `forge-pr-check` counts
+the label only when it was put on no earlier than this comment
+(designs/0072, amendment 1, agent-forge #813) or after the check first
+saw the head (agent-forge #665). It then reads the head again: if it
+moved while the label went on, the label comes off and it refuses (exit
+1), so the label never stays on a head the reviewer didn't read
+(agent-forge #732); if taking it off fails then, it exits 2 saying the
+label is on a head nobody
 read, to be taken off by hand. It records the pull request, head,
 body and `--also` contexts in
 `<state>/<project>/arm/<agent>.json` and prints `ARMED #<pr> <sha>`.

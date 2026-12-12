@@ -749,7 +749,8 @@ class ReviewedCase(StateCase):
                        for n, sha, _, _ in heads if n == pr]
             return base.done(args, 0, "".join(
                 json.dumps({"login": c[0], "body": c[1],
-                            "unedited": c[2] if len(c) > 2 else True}) + "\n"
+                            "unedited": c[2] if len(c) > 2 else True,
+                            "at": c[3] if len(c) > 3 else None}) + "\n"
                 for c in got))
         self.run = base.FakeRun(
             (base.is_pulls, base.done([], 0, rows)), (is_reviews, reviews),
@@ -995,6 +996,96 @@ class ReviewedHeads(ReviewedCase):
         self.tick([(7, base.SHA_A, "false", ["Review:armed"])])
         self.assertEqual(self.spawned, [])
         self.assertEqual(self.said("ARMED-UNBOUND"), [])
+
+    def stale_but_said(self, said_at, labelled="2026-10-09T11:55:00Z",
+                       sha=None):
+        # The label and the reviewer's comment both before this
+        # instance first saw the head (a slow instance's tick, #813).
+        os.remove(os.path.join(self.state_dir, pc.ARMED_FILE))
+        self.labelled[7] = labelled
+        self.comments[7] = [(self.REVIEWER,
+                             markers.armed_text(sha or base.SHA_A), True,
+                             said_at)]
+        self.tick([(7, base.SHA_A, "false", ["Review:armed"])])
+
+    def test_a_label_after_its_comment_counts_before_the_first_sighting(self):
+        # agent-forge #813, designs/0072 amendment 1: the comment names the
+        # commit, so the label can't be one left on from another head.
+        self.stale_but_said("2026-10-09T11:54:58Z")
+        self.assertEqual([s[1] for s in self.spawned], [base.SHA_A])
+        self.assertEqual(self.said("RELEASED"), [
+            "RELEASED mac #7 aaaaaaaaaa: armed"])
+        self.assertEqual(self.said("ARMED-STALE"), [])
+        self.assertTrue(self.armed_state()["heads"][base.SHA_A]["fresh"])
+
+    def test_a_label_in_the_same_second_as_its_comment_counts(self):
+        self.stale_but_said("2026-10-09T11:55:00Z")
+        self.assertEqual([s[1] for s in self.spawned], [base.SHA_A])
+
+    def test_a_label_put_on_before_its_comment_is_still_stale(self):
+        # Left on from before: the comment alone doesn't date it.
+        self.stale_but_said("2026-10-09T11:56:00Z")
+        self.assertEqual(self.spawned, [])
+        self.assertEqual(len(self.said("ARMED-STALE")), 1)
+
+    def test_an_edited_comment_doesnt_date_the_label(self):
+        os.remove(os.path.join(self.state_dir, pc.ARMED_FILE))
+        self.labelled[7] = "2026-10-09T11:55:00Z"
+        self.comments[7] = [(self.REVIEWER, markers.armed_text(base.SHA_A),
+                             False, "2026-10-09T11:50:00Z")]
+        self.tick([(7, base.SHA_A, "false", ["Review:armed"])])
+        self.assertEqual(self.spawned, [])
+        self.assertEqual(len(self.said("ARMED-STALE")), 1)
+
+    def test_a_comment_naming_an_older_head_doesnt_date_the_label(self):
+        self.stale_but_said("2026-10-09T11:50:00Z", sha=base.SHA_B)
+        self.assertEqual(self.spawned, [])
+        self.assertEqual(len(self.said("ARMED-STALE")), 1)
+        self.assertEqual(self.said("ARMED-UNBOUND"), [])
+
+    def test_no_comment_leaves_an_early_label_stale(self):
+        os.remove(os.path.join(self.state_dir, pc.ARMED_FILE))
+        self.labelled[7] = "2026-10-09T11:55:00Z"
+        self.comments[7] = []
+        self.tick([(7, base.SHA_A, "false", ["Review:armed"])])
+        self.assertEqual(self.spawned, [])
+        self.assertEqual(len(self.said("ARMED-STALE")), 1)
+
+    def test_the_earliest_comment_naming_the_head_dates_the_label(self):
+        os.remove(os.path.join(self.state_dir, pc.ARMED_FILE))
+        self.labelled[7] = "2026-10-09T11:55:00Z"
+        self.comments[7] = [
+            (self.REVIEWER, markers.armed_text(base.SHA_A), True,
+             "2026-10-09T11:58:00Z"),
+            (self.REVIEWER, markers.armed_text(base.SHA_A), True,
+             "2026-10-09T11:54:00Z")]
+        self.tick([(7, base.SHA_A, "false", ["Review:armed"])])
+        self.assertEqual([s[1] for s in self.spawned], [base.SHA_A])
+
+    def test_the_owners_early_label_is_still_stale(self):
+        os.remove(os.path.join(self.state_dir, pc.ARMED_FILE))
+        self.labeller[8] = "Example-Owner"
+        self.labelled[8] = "2026-10-09T11:55:00Z"
+        self.comments[8] = [("Example-Owner", markers.armed_text(base.SHA_B),
+                             True, "2026-10-09T11:50:00Z")]
+        self.tick([(8, base.SHA_B, "false", ["Review:armed"])])
+        self.assertFalse(self.armed_state()["heads"][base.SHA_B]["fresh"])
+        self.assertEqual(len(self.said("ARMED-STALE")), 1)
+
+    def test_armed_named_keeps_the_earliest_time_per_head(self):
+        rows = "".join(json.dumps(c) + "\n" for c in (
+            {"login": "x", "body": markers.armed_text(base.SHA_A),
+             "unedited": True, "at": "2026-10-09T12:00:00Z"},
+            {"login": "x", "body": markers.armed_text(base.SHA_A),
+             "unedited": True, "at": "2026-10-09T11:00:00Z"},
+            {"login": "x", "body": markers.armed_text(base.SHA_B),
+             "unedited": True, "at": None},
+            {"login": "y", "body": markers.armed_text(base.SHA_B),
+             "unedited": True, "at": "2026-10-09T10:00:00Z"}))
+        got = pc.armed_named(7, "x", "tok", base.FakeRun(
+            (is_comments, lambda args: base.done(args, 0, rows))))
+        self.assertEqual(got, {base.SHA_A: "2026-10-09T11:00:00Z",
+                               base.SHA_B: None})
 
     def test_the_owners_label_needs_no_comment(self):
         self.comments[8] = []
