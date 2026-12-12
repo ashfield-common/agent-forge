@@ -137,6 +137,12 @@ A pull request is a candidate when all of these hold:
   author's remarks and other approvals too. Anything else makes it the
   reviewer's again, and the Merger says so once per approval and
   remark;
+* **its base hasn't changed since the approval.** An approval is of
+  the diff against the base the pull request had then, so a retarget
+  after it, by anyone, the author included, holds it until a newer
+  approval, and the Merger asks the approver, once, to review it
+  against the new base. Only the Merger's own retarget of a stack's
+  layer after the layer below merged doesn't;
 * no request for changes stands: a reviewer's newest verdict that is
   `CHANGES_REQUESTED` holds it until that reviewer reviews again or it
   is dismissed;
