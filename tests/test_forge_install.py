@@ -112,6 +112,32 @@ class Install(unittest.TestCase):
         self.assertIn("FOREIGN", self.err[0])
         self.assertEqual(self.head(), self.v1)
 
+    def test_an_installation_from_an_old_address_is_moved_to_the_new(self):
+        self.pin("%s v1\n" % self.v1)
+        self.main()
+        self.pin("%s v2\n" % self.v2)
+        old = "https://github.com/abligh/agent-forge.git"
+        self.r.git(self.install, "remote", "set-url", "origin", old)
+        with mock.patch.dict(tool.MOVED, {old: self.url}, clear=True):
+            self.assertEqual(self.main(), 0)
+        self.assertIn("MOVED", self.out[0])
+        self.assertIn(self.url, self.out[0])
+        self.assertEqual(self.head(), self.v2)
+        self.assertEqual(self.r.git(self.install, "remote", "get-url",
+                                    "origin").stdout.strip(), self.url)
+        # Only to the address it moved to: another --url is still foreign.
+        self.r.git(self.install, "remote", "set-url", "origin", old)
+        with mock.patch.dict(tool.MOVED, {old: "file:///elsewhere"},
+                             clear=True):
+            self.assertEqual(self.main(), 2)
+        self.assertIn("FOREIGN", self.err[0])
+
+    def test_the_old_addresses_move_to_the_default(self):
+        for old in tool.MOVED:
+            self.assertTrue(tool.moved(old + ".git", tool.DEFAULT_URL))
+            self.assertFalse(tool.moved(old, "https://example.com/x"))
+        self.assertFalse(tool.moved(tool.DEFAULT_URL, tool.DEFAULT_URL))
+
     def test_a_running_job_is_waited_for_and_new_ones_are_held_off(self):
         self.pin("%s v1\n" % self.v1)
         self.main()
