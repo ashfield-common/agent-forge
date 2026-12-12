@@ -1,7 +1,8 @@
 # 0072: An armed label counts only for the head it was armed at
 
 * Status: approved (Alex Bligh, 2026-12-04, #762: "Approved").
-  Amendment 1 (a reviewer's comment dates its label, #813): proposed
+  Amendment 1 (a reviewer's comment dates its label, #813): approved
+  (Alex Bligh, 2026-12-09, #816: "Approved", of f016d09)
 * Author: XMPPEngineer
 * Date: 2026-12-04
 * Issue: #732
