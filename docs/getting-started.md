@@ -298,7 +298,7 @@ variable lines, so each line is written out in full; replace
 PATH=/usr/local/bin:/usr/bin:/bin
 
 # Keeps ~/.local/share/agent-forge at .agent-forge/pin; never through forge-cron-run.
-*/5 * * * * FORGE_CRON_CHECKOUT=/home/build/widget-cron /home/build/.local/share/agent-forge/bin/forge-install --versions
+*/5 * * * * FORGE_CRON_CHECKOUT=/home/build/widget-cron /home/build/.local/share/agent-forge/bin/forge-install --versions --url https://github.com/ashfield-opensource/agent-forge.git
 # The build check, the Merger and the router.
 * * * * *   FORGE_CRON_CHECKOUT=/home/build/widget-cron /home/build/.local/bin/forge-cron-run forge-pr-check --post
 */2 * * * * FORGE_CRON_CHECKOUT=/home/build/widget-cron /home/build/.local/bin/forge-cron-run forge-merger

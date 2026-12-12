@@ -104,7 +104,7 @@ minutes, moves the installation to the pin once it changes. With
 switches a symlink, so no job is waited for and none is held off:
 
 ```sh
-* * * * * FORGE_CRON_CHECKOUT=$HOME/my-project-cron $HOME/.local/share/agent-forge/bin/forge-install --versions
+* * * * * FORGE_CRON_CHECKOUT=$HOME/my-project-cron $HOME/.local/share/agent-forge/bin/forge-install --versions --url https://github.com/ashfield-opensource/agent-forge.git
 ```
 
 Without it, the installation is moved in place, between jobs.
